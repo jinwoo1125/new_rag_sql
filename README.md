@@ -1,13 +1,13 @@
-**English** | [한국어](README.ko.md)
+**English** | [한국어](https://github.com/jinwoo1125/ragsql/blob/main/README.ko.md)
 
 # RAGSQL
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/jinwoo1125/ragsql/blob/main/LICENSE)
 
 > **A RAG-native SQL query language and rule-based query optimizer engine**: run local hybrid retrieval (Vector + BM25), adaptive reranking, LLM answer generation with citations, and `EXPLAIN ANALYZE` profiling without managing a separate database server.
 
-![RAGSQL Demo](assets/demo.gif)
+![RAGSQL Demo](https://raw.githubusercontent.com/jinwoo1125/ragsql/main/assets/demo.gif)
 
 ---
 
@@ -56,7 +56,13 @@ Relational databases are fast and easy to reason about because developers declar
 
 ## Installation
 
-RAGSQL is not published on PyPI yet. Install it from source:
+```bash
+pip install ragsql
+# with the MCP server:
+pip install "ragsql[mcp]"
+```
+
+To run the examples and benchmarks, or to contribute, install from source:
 
 ```bash
 git clone https://github.com/jinwoo1125/ragsql.git
@@ -65,15 +71,9 @@ uv sync                  # core
 uv sync --extra mcp      # core + MCP server
 ```
 
-Or install directly from GitHub with pip:
-
-```bash
-pip install "git+https://github.com/jinwoo1125/ragsql.git"
-# with the MCP server:
-pip install "ragsql[mcp] @ git+https://github.com/jinwoo1125/ragsql.git"
-```
-
 ## Quickstart (1 Minute)
+
+From a source checkout (the demo files are not in the package):
 
 ```bash
 # Run the end-to-end demo (works completely offline without API keys)
@@ -187,15 +187,19 @@ uv run ragsql --allow-outside-root
 
 RAGSQL ships with a local **stdio MCP server** (`ragsql mcp`) that exposes a single `execute(sql)` tool with embedded syntax documentation so AI agents can ingest, query, and profile RAG collections out of the box (no open network ports).
 
-It needs the optional `mcp` extra (see [Installation](#installation)). Replace `/path/to/ragsql` with the folder you cloned. The server runs in that folder, so `INGEST` paths resolve there (add `--allow-outside-root` to read other folders).
+It needs the optional `mcp` extra (see [Installation](#installation)). `INGEST` paths resolve against the server's working directory (add `--allow-outside-root` to read other folders).
 
 ### Claude Code
 
+Run this in your project folder; Claude Code starts the server there:
+
 ```bash
-claude mcp add ragsql -- uv --directory /path/to/ragsql run --extra mcp ragsql mcp --db ./ragsql.duckdb
+claude mcp add ragsql -- uvx --from "ragsql[mcp]" ragsql mcp --db ./ragsql.duckdb
 ```
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Desktop
+
+These clients don't let you pick the working directory, so run from a clone and replace `/path/to/ragsql` with its folder:
 
 ```json
 {
@@ -337,11 +341,11 @@ Contributions, bug reports, and feature ideas are very welcome!
      ```
    - Never commit API keys, `.env` files, or local database files.
 
-See [docs/spec.md](docs/spec.md) for the full RAGSQL v0.1 language specification and EBNF grammar.
+See [docs/spec.md](https://github.com/jinwoo1125/ragsql/blob/main/docs/spec.md) for the full RAGSQL v0.1 language specification and EBNF grammar.
 
 ---
 
 ## License
 
-This project is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
+This project is licensed under the **MIT License**. See [LICENSE](https://github.com/jinwoo1125/ragsql/blob/main/LICENSE) for details.
 You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the software with attribution.

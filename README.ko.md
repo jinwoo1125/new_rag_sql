@@ -56,7 +56,13 @@
 
 ## 설치
 
-RAGSQL은 아직 PyPI에 배포되지 않았습니다. 소스에서 설치하세요.
+```bash
+pip install ragsql
+# MCP 서버 포함:
+pip install "ragsql[mcp]"
+```
+
+예제·벤치마크를 실행하거나 기여하려면 소스에서 설치하세요.
 
 ```bash
 git clone https://github.com/jinwoo1125/ragsql.git
@@ -65,15 +71,9 @@ uv sync                  # 기본
 uv sync --extra mcp      # 기본 + MCP 서버
 ```
 
-또는 pip로 GitHub에서 바로 설치할 수 있습니다.
-
-```bash
-pip install "git+https://github.com/jinwoo1125/ragsql.git"
-# MCP 서버 포함:
-pip install "ragsql[mcp] @ git+https://github.com/jinwoo1125/ragsql.git"
-```
-
 ## 빠른 시작 (1분)
+
+소스 checkout에서 실행하세요(데모 파일은 패키지에 포함되지 않습니다).
 
 ```bash
 # 엔드투엔드 데모 실행 (API 키 없이 완전히 오프라인으로 동작)
@@ -187,15 +187,19 @@ uv run ragsql --allow-outside-root
 
 RAGSQL은 로컬 **stdio MCP 서버**(`ragsql mcp`)를 제공합니다. 문법 문서가 포함된 `execute(sql)` 도구 하나를 노출하므로, AI 에이전트가 별도 설정 없이 RAG 컬렉션을 적재·조회·프로파일링할 수 있습니다(네트워크 포트를 열지 않음).
 
-선택 의존성 `mcp`가 필요합니다([설치](#설치) 참고). `/path/to/ragsql`을 clone한 폴더 경로로 바꾸세요. 서버는 그 폴더에서 실행되므로 `INGEST` 경로도 그 폴더를 기준으로 해석됩니다(다른 폴더를 읽으려면 `--allow-outside-root` 추가).
+선택 의존성 `mcp`가 필요합니다([설치](#설치) 참고). `INGEST` 경로는 서버의 작업 디렉터리를 기준으로 해석됩니다(다른 폴더를 읽으려면 `--allow-outside-root` 추가).
 
 ### Claude Code
 
+프로젝트 폴더에서 실행하세요. Claude Code가 그 폴더에서 서버를 띄웁니다.
+
 ```bash
-claude mcp add ragsql -- uv --directory /path/to/ragsql run --extra mcp ragsql mcp --db ./ragsql.duckdb
+claude mcp add ragsql -- uvx --from "ragsql[mcp]" ragsql mcp --db ./ragsql.duckdb
 ```
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Desktop
+
+이 클라이언트들은 작업 디렉터리를 지정할 수 없으므로 clone한 폴더에서 실행하고, `/path/to/ragsql`을 그 폴더 경로로 바꾸세요.
 
 ```json
 {
