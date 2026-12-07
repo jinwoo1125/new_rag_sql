@@ -23,7 +23,7 @@
   2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`와 `HYBRID MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 임베딩이 거의 같아도 키워드는 다를 수 있기 때문입니다(예: `2025`와 `2026`). 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DROP` 시 자동으로 무효화됩니다.
   3. **적응형 리랭킹**: 1위 후보가 2위보다 상대 격차 15% 이상(`(s1 - s2) / s1 >= 0.15`) 앞서면 점수 스케일과 상관없이 리랭킹을 생략합니다.
 
-> **v0.1의 리랭커**: 기본 내장 리랭커는 로컬 어휘 기반 `MockRerankerProvider`이며, `--provider openai|ollama`에서도 마찬가지입니다(`RERANK BY '<model>'`의 모델 이름은 사용하지 않습니다). 실제 원격/GPU 리랭커를 쓰려면 `RerankerProvider` 인터페이스를 구현해 `Engine(reranker=...)`로 연결하세요([직접 만든 리랭커 연결](#직접-만든-리랭커-연결) 참고).
+> **리랭커**: 기본 리랭커는 오프라인 어휘 기반 `MockRerankerProvider`이며 `RERANK BY '<model>'`의 모델 이름은 사용하지 않습니다. 실제 리랭킹에는 `--reranker cohere|jina`나 자체 호스팅 `/rerank` 서버를 쓰거나([실제 리랭커 연결](#실제-리랭커-연결-cohere-jina-자체-호스팅) 참고), 직접 만든 `RerankerProvider`를 연결하세요([직접 만든 리랭커 연결](#직접-만든-리랭커-연결) 참고).
   4. **후보군 가지치기**: `LIMIT`이 생략되면 1차 후보 추출 개수(`max(top_k * 4, 20)`)를 자동으로 정합니다.
 - **서버 설정 불필요**: **DuckDB**(`:memory:` 또는 로컬 `.duckdb` 파일 하나) 위에서 내장 실행되며, 즉시 테스트할 수 있는 결정적 오프라인 Mock 프로바이더와 실제 모델용 의존성 없는 OpenAI/Ollama 호환 HTTP 프로바이더를 제공합니다.
 - **다국어 토큰화**: Unicode + 한글 바이그램 BM25와 feature hashing이 영어와 한국어 코퍼스 모두에서 잘 동작합니다.
@@ -152,6 +152,29 @@ local_engine = Engine(
 )
 ```
 
+### 실제 리랭커 연결 (Cohere, Jina, 자체 호스팅)
+
+`HTTPRerankerProvider`는 Cohere 형식의 `/rerank` 엔드포인트(Cohere v2, Jina, vLLM, Infinity)를 호출합니다. CLI와 MCP 서버에서는 호스팅 프리셋을 고르면 됩니다. API 키는 해당 환경 변수에서 읽고 그 제공자에게만 보냅니다.
+
+```bash
+COHERE_API_KEY=... ragsql --reranker cohere   # 기본 모델 rerank-v5.0-pro
+JINA_API_KEY=...   ragsql --reranker jina     # 기본 모델 jina-reranker-v3.5
+ragsql --reranker cohere --rerank-model rerank-v4.0-fast
+```
+
+`RERANK BY '<model>' TOP k`로 질의마다 모델을 바꿀 수 있고, `RERANK TOP k`만 쓰면 기본 모델을 씁니다. localhost에서 자체 호스팅하는 서버는 키가 필요 없습니다.
+
+```python
+from ragsql import Engine
+from ragsql.providers import HTTPRerankerProvider
+
+engine = Engine(
+    reranker=HTTPRerankerProvider(
+        base_url="http://localhost:8000/v1", default_model="BAAI/bge-reranker-v2-m3"
+    )
+)
+```
+
 ### 직접 만든 리랭커 연결
 
 아래 `rerank` 메서드만 있으면 어떤 객체든 `RerankerProvider`로 쓸 수 있습니다.
@@ -228,6 +251,7 @@ claude mcp add ragsql -- uvx --from "ragsql[mcp]" ragsql mcp --db ./ragsql.duckd
 - `--db <path>`: 컬렉션을 로컬 `.duckdb` 파일에 저장합니다(기본값 `:memory:`).
 - `--provider mock|openai|ollama`: 오프라인 결정적 mock(기본값), OpenAI(`OPENAI_API_KEY` 환경 변수), 로컬 Ollama(`http://localhost:11434/v1`) 중에서 고릅니다.
 - `--embed-model <name>` / `--llm-model <name>`: 기본 임베딩 또는 LLM 모델 이름을 바꿉니다.
+- `--reranker mock|cohere|jina` / `--rerank-model <name>`: 리랭커를 고르고(기본값은 오프라인 `mock`, `cohere`/`jina`는 `COHERE_API_KEY`/`JINA_API_KEY`를 읽음) 기본 모델을 바꿉니다.
 - `--allow-outside-root`: `INGEST`가 작업 디렉터리 밖의 파일을 읽도록 허용합니다(기본값 꺼짐).
 - `--no-optimize`: 규칙 기반 옵티마이저를 끕니다.
 
@@ -290,7 +314,7 @@ uv run python benchmarks/run_eval.py
 uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
 ```
 
-옵션: `--provider mock|ollama|openai`(기본값 `mock`, 완전 오프라인), `--embed-model`, `--base-url`, `--distractors N`(카테고리당 distractor 청크 수, 기본값 38).
+옵션: `--provider mock|ollama|openai`(기본값 `mock`, 완전 오프라인), `--embed-model`, `--base-url`, `--reranker mock|cohere|jina`, `--rerank-model`, `--distractors N`(카테고리당 distractor 청크 수, 기본값 38). 실제 리랭커를 쓰면 `RerankSkips`는 옵티마이저가 아낀 리랭커 API 호출 수입니다.
 
 5개 카테고리, 200개 청크의 합성 코퍼스에서 측정했습니다(평가 질의 10개, 내장 DuckDB, 오프라인 Mock 프로바이더). 지연 시간은 한 기기에서 한 번 실행한 값이며 실행마다 달라집니다. 패스당 질의가 10개라 p95는 사실상 가장 느린 질의의 값입니다.
 

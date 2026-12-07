@@ -1,9 +1,10 @@
-"""Zero-dependency OpenAI-compatible HTTP providers (supports OpenAI, Ollama /v1, vLLM, etc.)."""
+"""Zero-dependency HTTP providers: OpenAI-compatible (OpenAI, Ollama /v1, vLLM) and rerank APIs."""
 
 from __future__ import annotations
 
 import json
 import os
+import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from typing import Any
@@ -25,8 +26,13 @@ def _post_json(
         headers["Authorization"] = f"Bearer {api_key}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # The body carries the API's reason (e.g. unknown model); HTTPError's message drops it.
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
 
 
 def _checked_base_url(base_url: str) -> str:
@@ -42,13 +48,14 @@ def _resolve_api_key(base_url: str, api_key: str | None) -> str | None:
     return os.environ.get("OPENAI_API_KEY") if base_url == OPENAI_BASE_URL else None
 
 
-def _ensure_auth(base_url: str, api_key: str | None) -> None:
+def _ensure_auth(
+    base_url: str,
+    api_key: str | None,
+    hint: str = "set OPENAI_API_KEY for the OpenAI API, or pass api_key= for a custom base_url",
+) -> None:
     is_local = urlparse(base_url).hostname in _LOCAL_HOSTS
     if not api_key and not is_local:
-        raise RuntimeError(
-            "API key is required (set OPENAI_API_KEY for the OpenAI API, "
-            "or pass api_key= for a custom base_url)."
-        )
+        raise RuntimeError(f"API key is required ({hint}).")
 
 
 class OpenAICompatEmbeddingProvider:
@@ -146,3 +153,60 @@ class OpenAICompatLLMProvider:
             timeout=self.timeout,
         )
         return str(resp["choices"][0]["message"]["content"]).strip()
+
+
+class HTTPRerankerProvider:
+    """Reranker for Cohere-style `/rerank` endpoints (Cohere v2, Jina, vLLM, Infinity).
+
+    Sends `{model, query, documents, top_n}` and reads `results[].{index, relevance_score}`.
+    The API key is only what you pass: no environment variable is read here.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        default_model: str,
+        api_key: str | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        self.base_url = _checked_base_url(base_url)
+        self._api_key = api_key
+        self.default_model = default_model
+        self.timeout = timeout
+
+    def rerank(
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_k: int,
+        model: str | None = None,
+    ) -> list[tuple[int, float]]:
+        if top_k <= 0 or not documents:
+            return []
+        _ensure_auth(
+            self.base_url,
+            self._api_key,
+            hint="set COHERE_API_KEY / JINA_API_KEY for --reranker cohere / jina, "
+            "or pass api_key= for a custom base_url",
+        )
+        resp = _post_json(
+            f"{self.base_url}/rerank",
+            {
+                "model": model or self.default_model,
+                "query": query,
+                "documents": list(documents),
+                "top_n": top_k,
+            },
+            api_key=self._api_key,
+            timeout=self.timeout,
+        )
+        ranked: list[tuple[int, float]] = []
+        for item in resp["results"]:
+            idx = int(item["index"])
+            if not 0 <= idx < len(documents):
+                raise ValueError(f"Rerank API returned out-of-range document index {idx}")
+            ranked.append((idx, float(item["relevance_score"])))
+        ranked.sort(key=lambda pair: (-pair[1], pair[0]))
+        return ranked[:top_k]

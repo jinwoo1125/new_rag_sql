@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -24,12 +25,22 @@ from ragsql.engine import (
 )
 from ragsql.parser import ParseError
 from ragsql.planner import PlanError
-from ragsql.providers import OpenAICompatEmbeddingProvider, OpenAICompatLLMProvider
+from ragsql.providers import (
+    HTTPRerankerProvider,
+    OpenAICompatEmbeddingProvider,
+    OpenAICompatLLMProvider,
+)
 
 # provider -> (base_url, default embedding model, default LLM model)
 _PROVIDER_DEFAULTS = {
     "openai": ("https://api.openai.com/v1", "text-embedding-3-small", "gpt-4o-mini"),
     "ollama": ("http://localhost:11434/v1", "nomic-embed-text", "llama3.2"),
+}
+
+# reranker -> (base_url, default model, API key env var; sent only to that base_url)
+_RERANKER_DEFAULTS = {
+    "cohere": ("https://api.cohere.com/v2", "rerank-v5.0-pro", "COHERE_API_KEY"),
+    "jina": ("https://api.jina.ai/v1", "jina-reranker-v3.5", "JINA_API_KEY"),
 }
 
 # Errors reported to the user (CLI/REPL) or agent (MCP) instead of crashing the session.
@@ -49,20 +60,28 @@ def _build_providers(
     provider: str,
     embed_model: str | None,
     llm_model: str | None,
+    reranker: str = "mock",
+    rerank_model: str | None = None,
 ) -> dict[str, Any]:
     """Return Engine provider kwargs; `mock` keeps the Engine's offline defaults."""
-    if provider == "mock":
-        return {}
-    base_url, default_embed, default_llm = _PROVIDER_DEFAULTS[provider]
-    api_key = "" if provider == "ollama" else None  # never forward OPENAI_API_KEY to Ollama
-    return {
-        "embedder": OpenAICompatEmbeddingProvider(
+    kwargs: dict[str, Any] = {}
+    if provider != "mock":
+        base_url, default_embed, default_llm = _PROVIDER_DEFAULTS[provider]
+        api_key = "" if provider == "ollama" else None  # never forward OPENAI_API_KEY to Ollama
+        kwargs["embedder"] = OpenAICompatEmbeddingProvider(
             base_url=base_url, api_key=api_key, default_model=embed_model or default_embed
-        ),
-        "llm": OpenAICompatLLMProvider(
+        )
+        kwargs["llm"] = OpenAICompatLLMProvider(
             base_url=base_url, api_key=api_key, default_model=llm_model or default_llm
-        ),
-    }
+        )
+    if reranker != "mock":
+        base_url, default_rerank, key_env = _RERANKER_DEFAULTS[reranker]
+        kwargs["reranker"] = HTTPRerankerProvider(
+            base_url=base_url,
+            api_key=os.environ.get(key_env),
+            default_model=rerank_model or default_rerank,
+        )
+    return kwargs
 
 
 def _truncate(text: str, max_len: int = 60) -> str:
@@ -285,6 +304,13 @@ def main(
         action="store_true",
         help="Allow INGEST to read files outside the working directory (off by default).",
     )
+    parser.add_argument(
+        "--reranker",
+        choices=["mock", *_RERANKER_DEFAULTS],
+        default="mock",
+        help="Reranker (default: offline mock); cohere/jina read COHERE_API_KEY/JINA_API_KEY.",
+    )
+    parser.add_argument("--rerank-model", help="Override the reranker's default model.")
     parser.add_argument("--embed-model", help="Override the provider's embedding model.")
     parser.add_argument("--llm-model", help="Override the provider's LLM model.")
     parser.add_argument(
@@ -299,6 +325,8 @@ def main(
         help="Execute a RAGSQL script file and exit.",
     )
     args = parser.parse_args(argv)
+    if args.reranker == "mock" and args.rerank_model:
+        parser.error("--rerank-model needs --reranker cohere or jina")
 
     in_stream = inp or sys.stdin
     out_stream = out or sys.stdout
@@ -308,7 +336,9 @@ def main(
         backend=DuckDBBackend(args.db),
         optimize=not args.no_optimize,
         allow_outside_root=args.allow_outside_root,
-        **_build_providers(args.provider, args.embed_model, args.llm_model),
+        **_build_providers(
+            args.provider, args.embed_model, args.llm_model, args.reranker, args.rerank_model
+        ),
     )
     try:
         if args.mode == "mcp":

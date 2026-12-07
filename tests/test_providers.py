@@ -253,3 +253,111 @@ def test_embedding_requests_are_batched(monkeypatch: pytest.MonkeyPatch) -> None
     assert sizes == [4, 4, 2]
     with pytest.raises(ValueError, match="batch_size"):
         embedder.embed(texts, batch_size=0)
+
+
+def _fake_rerank_api(
+    monkeypatch: pytest.MonkeyPatch, results: list[dict[str, Any]]
+) -> list[tuple[str, dict[str, Any], str | None]]:
+    calls: list[tuple[str, dict[str, Any], str | None]] = []
+
+    def fake_post_json(
+        url: str, payload: dict[str, Any], *, api_key: str | None = None, timeout: float = 30.0
+    ) -> dict[str, Any]:
+        _ = timeout
+        calls.append((url, payload, api_key))
+        return {"results": results}
+
+    monkeypatch.setattr("ragsql.providers.openai_compat._post_json", fake_post_json)
+    return calls
+
+
+def test_http_reranker_request_and_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ragsql.providers import HTTPRerankerProvider
+
+    calls = _fake_rerank_api(
+        monkeypatch,
+        [
+            {"index": 2, "relevance_score": 0.3},
+            {"index": 0, "relevance_score": 0.9},
+            {"index": 1, "relevance_score": 0.5},
+        ],
+    )
+    reranker = HTTPRerankerProvider(base_url="http://localhost:8000/v1/", default_model="m-def")
+    assert reranker.rerank("q", ["a", "b", "c"], top_k=2) == [(0, 0.9), (1, 0.5)]
+    assert reranker.rerank("q", ["a", "b", "c"], top_k=2, model="m-x")
+    assert reranker.rerank("q", [], top_k=2) == []
+    url, payload, key = calls[0]
+    assert url == "http://localhost:8000/v1/rerank"
+    assert payload == {"model": "m-def", "query": "q", "documents": ["a", "b", "c"], "top_n": 2}
+    assert key is None
+    assert calls[1][1]["model"] == "m-x"
+    assert len(calls) == 2
+
+    _fake_rerank_api(monkeypatch, [{"index": 5, "relevance_score": 1.0}])
+    with pytest.raises(ValueError, match="out-of-range"):
+        reranker.rerank("q", ["a"], top_k=1)
+
+
+def test_reranker_keys_only_go_to_their_preset(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ragsql.cli import _build_providers
+    from ragsql.providers import HTTPRerankerProvider
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("COHERE_API_KEY", "co-key")
+    monkeypatch.setenv("JINA_API_KEY", "jina-key")
+    calls = _fake_rerank_api(monkeypatch, [{"index": 0, "relevance_score": 1.0}])
+
+    _build_providers("mock", None, None, "cohere")["reranker"].rerank("q", ["a"], top_k=1)
+    _build_providers("mock", None, None, "jina", "jina-x")["reranker"].rerank("q", ["a"], top_k=1)
+    assert [(c[0], c[1]["model"], c[2]) for c in calls] == [
+        ("https://api.cohere.com/v2/rerank", "rerank-v5.0-pro", "co-key"),
+        ("https://api.jina.ai/v1/rerank", "jina-x", "jina-key"),
+    ]
+    assert "reranker" not in _build_providers("ollama", None, None)
+
+    # A custom remote URL never borrows an environment key.
+    with pytest.raises(RuntimeError, match="COHERE_API_KEY"):
+        HTTPRerankerProvider(base_url="https://rr.example.com", default_model="m").rerank(
+            "q", ["a"], top_k=1
+        )
+    monkeypatch.delenv("COHERE_API_KEY")
+    with pytest.raises(RuntimeError, match="API key is required"):
+        _build_providers("mock", None, None, "cohere")["reranker"].rerank("q", ["a"], top_k=1)
+
+
+def test_http_error_body_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import urllib.error
+
+    from ragsql.providers.openai_compat import _post_json
+
+    def fake_urlopen(req: Any, timeout: float) -> Any:
+        _ = timeout
+        raise urllib.error.HTTPError(
+            req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"message":"model not found"}')
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RuntimeError, match=r"HTTP 400 from http://x/rerank: .*model not found"):
+        _post_json("http://x/rerank", {})
+
+
+def test_engine_routes_rerank_model_to_http_reranker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ragsql import Engine
+    from ragsql.providers import HTTPRerankerProvider
+
+    engine = Engine(
+        reranker=HTTPRerankerProvider(base_url="http://localhost:9/v1", default_model="m-def"),
+        optimize=False,  # no adaptive skip, no cache: every query calls the reranker
+    )
+    engine.execute(
+        "INGEST FROM 'examples/sample_docs/*.md' INTO kb CHUNK BY (size = 300, overlap = 40)"
+    )
+    calls = _fake_rerank_api(
+        monkeypatch, [{"index": 0, "relevance_score": 0.2}, {"index": 1, "relevance_score": 0.8}]
+    )
+    base = "SELECT chunk_id, SCORE() AS score FROM kb WHERE content KEYWORD MATCH '연차' LIMIT 5"
+    res = engine.execute(f"{base} RERANK TOP 2")
+    engine.execute(f"{base} RERANK BY 'm-x' TOP 2")
+    assert [c[1]["model"] for c in calls] == ["m-def", "m-x"]
+    assert [row["score"] for row in res.rows] == [0.8, 0.2]

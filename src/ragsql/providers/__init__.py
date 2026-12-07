@@ -7,12 +7,14 @@ from ragsql.providers.mock import (
     MockRerankerProvider,
 )
 from ragsql.providers.openai_compat import (
+    HTTPRerankerProvider,
     OpenAICompatEmbeddingProvider,
     OpenAICompatLLMProvider,
 )
 
 __all__ = [
     "EmbeddingProvider",
+    "HTTPRerankerProvider",
     "LLMProvider",
     "MockEmbeddingProvider",
     "MockLLMProvider",

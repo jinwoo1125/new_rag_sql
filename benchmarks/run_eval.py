@@ -4,6 +4,7 @@ Runs fully offline with the mock providers by default:
 
     uv run python benchmarks/run_eval.py
     uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
+    COHERE_API_KEY=... uv run python benchmarks/run_eval.py --reranker cohere
 """
 
 from __future__ import annotations
@@ -17,12 +18,13 @@ from dataclasses import dataclass
 
 from ragsql import Engine, QueryResult
 from ragsql.backends import ChunkRecord, DuckDBBackend
-from ragsql.cli import _PROVIDER_DEFAULTS
+from ragsql.cli import _PROVIDER_DEFAULTS, _RERANKER_DEFAULTS, _build_providers
 from ragsql.providers import (
     EmbeddingProvider,
     MockEmbeddingProvider,
     MockRerankerProvider,
     OpenAICompatEmbeddingProvider,
+    RerankerProvider,
 )
 
 CATEGORIES = ("hr", "engineering", "security", "finance", "product")
@@ -184,10 +186,12 @@ def _optimizer_sql(case: EvalCase) -> str:
     )
 
 
-def _fresh_engine(chunks: list[ChunkRecord], embedder: EmbeddingProvider) -> Engine:
+def _fresh_engine(
+    chunks: list[ChunkRecord], embedder: EmbeddingProvider, reranker: RerankerProvider
+) -> Engine:
     backend = DuckDBBackend()
     backend.upsert_chunks("bench", chunks)
-    engine = Engine(backend=backend, embedder=embedder, reranker=MockRerankerProvider())
+    engine = Engine(backend=backend, embedder=embedder, reranker=reranker)
     # Untimed warm-up of the hybrid + rerank path; optimize=False so no cache entry is created.
     engine.execute(
         "SELECT chunk_id FROM bench WHERE content HYBRID MATCH 'warm up' LIMIT 20 RERANK TOP 3",
@@ -220,21 +224,28 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--provider", choices=["mock", "ollama", "openai"], default="mock")
     parser.add_argument("--embed-model", help="Embedding model (ollama/openai only).")
     parser.add_argument("--base-url", help="OpenAI-compatible base URL (ollama/openai only).")
+    parser.add_argument("--reranker", choices=["mock", *_RERANKER_DEFAULTS], default="mock")
+    parser.add_argument("--rerank-model", help="Reranker model (cohere/jina only).")
     parser.add_argument(
         "--distractors", type=int, default=38, help="Distractor chunks per category (default 38)."
     )
     args = parser.parse_args(argv)
     if args.provider == "mock" and (args.embed_model or args.base_url):
         parser.error("--embed-model/--base-url need --provider ollama or openai")
+    if args.reranker == "mock" and args.rerank_model:
+        parser.error("--rerank-model needs --reranker cohere or jina")
     if args.distractors < 0:
         parser.error("--distractors must be >= 0")
 
     embedder = _make_embedder(args)
+    reranker: RerankerProvider = _build_providers(
+        "mock", None, None, args.reranker, args.rerank_model
+    ).get("reranker", MockRerankerProvider())
     chunks = _build_corpus(embedder, args.distractors)
 
     print(
         f"Corpus: {len(chunks)} chunks across {len(CATEGORIES)} categories | "
-        f"Queries: {len(EVAL_CASES)} | Embedder: {args.provider}"
+        f"Queries: {len(EVAL_CASES)} | Embedder: {args.provider} | Reranker: {args.reranker}"
     )
     print("\n=== Experiment 1: Retrieval Strategy Comparison (Top-3, optimizer=OFF) ===")
     strategies: list[tuple[str, Callable[[EvalCase], str]]] = [
@@ -271,7 +282,7 @@ def main(argv: list[str] | None = None) -> None:
     ]
 
     for label, builder in strategies:
-        engine = _fresh_engine(chunks, embedder)
+        engine = _fresh_engine(chunks, embedder, reranker)
         m = _eval_pass(engine, builder, EVAL_CASES, optimize=False)
         print(
             f"- {label:28s} | Recall@3: {m['recall_at_3']:.2f} | MRR: {m['mrr']:.2f} | "
@@ -287,7 +298,7 @@ def main(argv: list[str] | None = None) -> None:
     # cache can never hit: the difference is only prefilter pushdown + adaptive rerank.
     cold: dict[bool, dict[str, float | int]] = {}
     for label, opt_flag in [("Optimizer OFF", False), ("Optimizer ON ", True)]:
-        engine = _fresh_engine(chunks, embedder)
+        engine = _fresh_engine(chunks, embedder, reranker)
         cold[opt_flag] = _eval_pass(engine, _optimizer_sql, EVAL_CASES, optimize=opt_flag)
         engine.close()
         assert cold[opt_flag]["cache_hits"] == 0
@@ -297,7 +308,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Cold-query speedup (Avg Latency): {off_ms / on_ms:.2f}x")
 
     print("\n=== Experiment 2b: Warm Repeated Workload, Optimizer ON (same 10 queries x 2) ===")
-    engine = _fresh_engine(chunks, embedder)
+    engine = _fresh_engine(chunks, embedder, reranker)
     first, second = (
         _eval_pass(engine, _optimizer_sql, EVAL_CASES, optimize=True) for _ in range(2)
     )
@@ -307,9 +318,14 @@ def main(argv: list[str] | None = None) -> None:
     warm_speedup = float(first["avg_ms"]) / max(float(second["avg_ms"]), 1e-6)
     print(f"Semantic-cache speedup on repeats (Avg Latency): {warm_speedup:.2f}x")
 
+    mocks = [
+        name
+        for name, kind in (("reranker", args.reranker), ("embedder", args.provider))
+        if kind == "mock"
+    ]
     print(
-        "\nNote: synthetic corpus, mock reranker"
-        + (" and mock embedder" if args.provider == "mock" else "")
+        "\nNote: synthetic corpus"
+        + (f", mock {' and mock '.join(mocks)}" if mocks else "")
         + "; Recall and latency with real embedding/LLM models will differ."
     )
 

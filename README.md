@@ -23,7 +23,7 @@ Relational databases are fast and easy to reason about because developers declar
   2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` and `HYBRID MATCH` hit only on the exact query (case- and whitespace-normalized), because near-identical embeddings can still differ in keywords (e.g. `2025` vs `2026`). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DROP`.
   3. **Adaptive Reranking**: skips reranking when the top-1 candidate already leads the runner-up by a relative gap of at least 15% (`(s1 - s2) / s1 >= 0.15`), independent of the score scale.
 
-> **Reranker in v0.1**: the built-in reranker is the local, lexical-overlap `MockRerankerProvider`, also with `--provider openai|ollama` (the `RERANK BY '<model>'` name is not used by it). To use a real remote or GPU reranker, implement the `RerankerProvider` interface and pass it as `Engine(reranker=...)` (see [Using Your Own Reranker](#using-your-own-reranker)).
+> **Reranker**: the default reranker is the offline, lexical-overlap `MockRerankerProvider` (it ignores the `RERANK BY '<model>'` name). For real reranking use `--reranker cohere|jina` or a self-hosted `/rerank` server (see [Real Rerankers](#real-rerankers-cohere-jina-self-hosted)), or plug in your own `RerankerProvider` (see [Using Your Own Reranker](#using-your-own-reranker)).
   4. **Candidate Pruning**: automatically selects a first-stage candidate fetch limit (`max(top_k * 4, 20)`) when `LIMIT` is omitted.
 - **Zero Server Setup**: Runs embedded on **DuckDB** (`:memory:` or a single local `.duckdb` file), with deterministic offline Mock providers for instant testing and zero-dependency OpenAI/Ollama-compatible HTTP providers for real models.
 - **Multilingual Tokenization**: Built-in Unicode + Hangul bigram BM25 and feature hashing work cleanly across both English and Korean corpora.
@@ -152,6 +152,29 @@ local_engine = Engine(
 )
 ```
 
+### Real Rerankers (Cohere, Jina, self-hosted)
+
+`HTTPRerankerProvider` calls any Cohere-style `/rerank` endpoint (Cohere v2, Jina, vLLM, Infinity). From the CLI or MCP server, pick a hosted preset; the key is read from its env var and sent only to that provider:
+
+```bash
+COHERE_API_KEY=... ragsql --reranker cohere   # default model rerank-v5.0-pro
+JINA_API_KEY=...   ragsql --reranker jina     # default model jina-reranker-v3.5
+ragsql --reranker cohere --rerank-model rerank-v4.0-fast
+```
+
+`RERANK BY '<model>' TOP k` overrides the model per query; plain `RERANK TOP k` uses the default. A self-hosted server needs no key on localhost:
+
+```python
+from ragsql import Engine
+from ragsql.providers import HTTPRerankerProvider
+
+engine = Engine(
+    reranker=HTTPRerankerProvider(
+        base_url="http://localhost:8000/v1", default_model="BAAI/bge-reranker-v2-m3"
+    )
+)
+```
+
 ### Using Your Own Reranker
 
 Any object with this `rerank` method works as a `RerankerProvider`:
@@ -228,6 +251,7 @@ Supported CLI & MCP flags:
 - `--db <path>`: Persist collections to a local `.duckdb` file (default `:memory:`).
 - `--provider mock|openai|ollama`: Choose offline deterministic mock (default), OpenAI (`OPENAI_API_KEY` env var), or local Ollama (`http://localhost:11434/v1`).
 - `--embed-model <name>` / `--llm-model <name>`: Override default embedding or LLM model names.
+- `--reranker mock|cohere|jina` / `--rerank-model <name>`: Choose the reranker (default offline `mock`; `cohere`/`jina` read `COHERE_API_KEY`/`JINA_API_KEY`) and override its default model.
 - `--allow-outside-root`: Allow `INGEST` to read files outside the working directory (off by default).
 - `--no-optimize`: Disable the rule-based optimizer.
 
@@ -290,7 +314,7 @@ uv run python benchmarks/run_eval.py
 uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
 ```
 
-Options: `--provider mock|ollama|openai` (default `mock`, fully offline), `--embed-model`, `--base-url`, `--distractors N` (distractor chunks per category, default 38).
+Options: `--provider mock|ollama|openai` (default `mock`, fully offline), `--embed-model`, `--base-url`, `--reranker mock|cohere|jina`, `--rerank-model`, `--distractors N` (distractor chunks per category, default 38). With a real reranker, `RerankSkips` counts the reranker API calls the optimizer avoided.
 
 Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation queries, embedded DuckDB, offline Mock providers). Latencies are from a single run on one machine and vary between runs; with 10 queries per pass, p95 is effectively the slowest query.
 
