@@ -397,7 +397,7 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 | `HYBRID MATCH` | none | 4% | 23% | – | 68% | 5% |
 | `HYBRID MATCH` | postfilter | 9% | 36% | 16% | 32% | 7% |
 
-> **결과**: 지연 시간은 컬렉션 크기에 비례해 늘어납니다. DuckDB 자체의 스캔과 코사인 계산은 작은 비중이고, 대부분은 가져온 **모든** 행에 대해 Python에서 하는 일입니다. `LIMIT` 적용 전에 행마다 `SearchHit`을 만들고(메타데이터 `json.loads` 포함), BM25를 위해 모든 문서를 토큰화합니다. 점수 정규화와 합치기는 무시할 만한 수준입니다.
+> **결과**: 지연 시간은 컬렉션 크기에 비례해 늘어납니다. DuckDB 자체의 스캔과 코사인 계산은 적은 쪽이고, 대부분은 가져온 **모든** 행에 대해 Python에서 하는 일입니다. `LIMIT` 적용 전에 행마다 `SearchHit`을 만들고(메타데이터 `json.loads` 포함), BM25를 위해 모든 문서를 토큰화합니다. 점수 정규화와 합치기는 무시할 만한 수준입니다.
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 

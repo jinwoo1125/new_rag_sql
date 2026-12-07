@@ -397,7 +397,7 @@ Where the time goes at 50k (one `cProfile`d query per row, share of `Engine.exec
 | `HYBRID MATCH` | none | 4% | 23% | – | 68% | 5% |
 | `HYBRID MATCH` | postfilter | 9% | 36% | 16% | 32% | 7% |
 
-> **Result**: latency grows linearly with the collection. DuckDB's own scan and cosine scoring is a small share; most of the time is Python work done for **every** fetched row: building a `SearchHit` (incl. `json.loads` of the metadata) before `LIMIT` is applied, and tokenizing every document for BM25. Score normalization and fusion are negligible.
+> **Result**: latency grows linearly with the collection. DuckDB's own scan and cosine scoring is the smaller part; most of the time is Python work done for **every** fetched row: building a `SearchHit` (incl. `json.loads` of the metadata) before `LIMIT` is applied, and tokenizing every document for BM25. Score normalization and fusion are negligible.
 
 Ran it with Ollama or another real model? Please share your numbers in the [Community Benchmarks thread (#17)](https://github.com/jinwoo1125/ragsql/issues/17).
 
