@@ -248,12 +248,12 @@ RERANK TOP 2;
 Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
 Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
 Steps:
-  1. EmbedQuery: kind=hybrid [rows: 1->1 | 0.197 ms]
-  2. SemanticCacheLookup: MISS [0.001 ms]
-  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 0.900 ms]
-  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.003 ms]
+  1. SemanticCacheLookup: MISS [0.001 ms]
+  2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.223 ms]
+  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 2.472 ms]
+  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.004 ms]
   5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.008 ms]
-Total Time: 1.148 ms
+Total Time: 2.751 ms
 ```
 
 Plain `EXPLAIN` shows the plan without running it. Execution order is `WHERE` → `LIMIT` (candidates by score) → `RERANK` → `ORDER BY` → `SELECT`:
@@ -295,9 +295,9 @@ Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation quer
 | Strategy | Recall@3 | MRR | Avg Latency |
 | :--- | :---: | :---: | :---: |
 | Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 1.75 ms |
-| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 3.31 ms |
-| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.83 ms |
-| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 4.44 ms |
+| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 2.64 ms |
+| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.39 ms |
+| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 3.47 ms |
 
 ### 2a. Cold Queries: Optimizer OFF vs ON (Metadata Filter + Hybrid + Rerank, `LIMIT 20` in both modes)
 
@@ -305,17 +305,17 @@ Each mode runs the 10 distinct queries once on its own fresh engine, so the sema
 
 | Mode | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Optimizer OFF** | 1.00 | 1.00 | 2.16 ms | 2.24 ms | 0 | 0 |
-| **Optimizer ON** | 1.00 | 1.00 | **1.60 ms** | 1.82 ms | 0 | 10 |
+| **Optimizer OFF** | 1.00 | 1.00 | 2.12 ms | 2.29 ms | 0 | 0 |
+| **Optimizer ON** | 1.00 | 1.00 | **1.69 ms** | 1.77 ms | 0 | 10 |
 
 ### 2b. Warm Repeated Workload: Optimizer ON, same 10 queries twice
 
 | Pass | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pass 1 (cold) | 1.00 | 1.00 | 1.58 ms | 1.70 ms | 0 | 10 |
-| Pass 2 (warm) | 1.00 | 1.00 | **0.41 ms** | 0.43 ms | 10 | 0 |
+| Pass 1 (cold) | 1.00 | 1.00 | 1.67 ms | 1.87 ms | 0 | 10 |
+| Pass 2 (warm) | 1.00 | 1.00 | **0.15 ms** | 0.19 ms | 10 | 0 |
 
-> **Result**: on cold queries the optimizer is **1.35x faster**; repeated queries are served from the semantic cache **3.82x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
+> **Result**: on cold queries the optimizer is **1.25x faster**; repeated queries are served from the semantic cache **11.05x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
 
 Ran it with Ollama or another real model? Please share your numbers in the [Community Benchmarks thread (#17)](https://github.com/jinwoo1125/ragsql/issues/17).
 

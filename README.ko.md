@@ -248,12 +248,12 @@ RERANK TOP 2;
 Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
 Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
 Steps:
-  1. EmbedQuery: kind=hybrid [rows: 1->1 | 0.197 ms]
-  2. SemanticCacheLookup: MISS [0.001 ms]
-  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 0.900 ms]
-  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.003 ms]
+  1. SemanticCacheLookup: MISS [0.001 ms]
+  2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.223 ms]
+  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 2.472 ms]
+  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.004 ms]
   5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.008 ms]
-Total Time: 1.148 ms
+Total Time: 2.751 ms
 ```
 
 `EXPLAIN`만 쓰면 실행하지 않고 계획만 보여 줍니다. 실행 순서는 `WHERE` → `LIMIT`(점수순 후보 추출) → `RERANK` → `ORDER BY` → `SELECT`입니다.
@@ -295,9 +295,9 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 | Strategy | Recall@3 | MRR | Avg Latency |
 | :--- | :---: | :---: | :---: |
 | Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 1.75 ms |
-| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 3.31 ms |
-| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.83 ms |
-| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 4.44 ms |
+| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 2.64 ms |
+| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.39 ms |
+| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 3.47 ms |
 
 ### 2a. 콜드 질의: 옵티마이저 OFF vs ON (메타데이터 필터 + Hybrid + Rerank, 두 모드 모두 `LIMIT 20`)
 
@@ -305,17 +305,17 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 
 | Mode | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Optimizer OFF** | 1.00 | 1.00 | 2.16 ms | 2.24 ms | 0 | 0 |
-| **Optimizer ON** | 1.00 | 1.00 | **1.60 ms** | 1.82 ms | 0 | 10 |
+| **Optimizer OFF** | 1.00 | 1.00 | 2.12 ms | 2.29 ms | 0 | 0 |
+| **Optimizer ON** | 1.00 | 1.00 | **1.69 ms** | 1.77 ms | 0 | 10 |
 
 ### 2b. 반복 워크로드(웜): 옵티마이저 ON, 같은 질의 10개를 두 번
 
 | Pass | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pass 1 (cold) | 1.00 | 1.00 | 1.58 ms | 1.70 ms | 0 | 10 |
-| Pass 2 (warm) | 1.00 | 1.00 | **0.41 ms** | 0.43 ms | 10 | 0 |
+| Pass 1 (cold) | 1.00 | 1.00 | 1.67 ms | 1.87 ms | 0 | 10 |
+| Pass 2 (warm) | 1.00 | 1.00 | **0.15 ms** | 0.19 ms | 10 | 0 |
 
-> **결과**: 콜드 질의에서 옵티마이저는 **1.35배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **3.82배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
+> **결과**: 콜드 질의에서 옵티마이저는 **1.25배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **11.05배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 
