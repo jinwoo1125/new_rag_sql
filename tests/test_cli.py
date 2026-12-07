@@ -45,7 +45,7 @@ def test_cli_repl_and_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     err = io.StringIO()
     rc = main([], inp=inp, out=out, err=err)
     assert rc == 0
-    assert "RAGSQL v0.1 Interactive Shell" in out.getvalue()
+    assert "Interactive Shell" in out.getvalue()
     assert "Error:" in err.getvalue()
 
 

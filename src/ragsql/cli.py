@@ -12,6 +12,7 @@ from typing import Any, TextIO
 
 import duckdb
 
+from ragsql import __version__
 from ragsql.backends import DuckDBBackend
 from ragsql.engine import (
     AskResult,
@@ -238,7 +239,7 @@ def run_script(engine: Engine, script: str, out: TextIO, err: TextIO) -> int:
 
 
 def run_repl(engine: Engine, inp: TextIO, out: TextIO, err: TextIO) -> int:
-    out.write("RAGSQL v0.1 Interactive Shell (type '.exit' to quit)\n")
+    out.write(f"RAGSQL v{__version__} Interactive Shell (type '.exit' to quit)\n")
     buffer: list[str] = []
     while True:
         prompt = "ragsql> " if not buffer else "   ...> "
