@@ -232,22 +232,39 @@ class DuckDBBackend:
         self._conn.execute(
             f'CREATE TABLE IF NOT EXISTS "{_REGISTRY_TABLE}" (name VARCHAR PRIMARY KEY)'
         )
-        # Older database files predate this column.
+        # Older database files predate these columns.
         self._conn.execute(
             f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS embed_model VARCHAR'
         )
+        self._conn.execute(
+            f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS embed_dim INTEGER'
+        )
 
-    def _ensure_collection(self, collection: str, embed_model: str | None) -> str:
+    def _ensure_collection(
+        self,
+        collection: str,
+        embed_model: str | None,
+        embed_dim: int | None = None,
+    ) -> str:
         tbl = _table_name(collection)
         row = self._conn.execute(
-            f'SELECT embed_model FROM "{_REGISTRY_TABLE}" WHERE name = ?', [collection]
+            f'SELECT embed_model, embed_dim FROM "{_REGISTRY_TABLE}" WHERE name = ?',
+            [collection],
         ).fetchone()
-        if row is not None and row[0] != embed_model:
-            raise ValueError(
-                f"Collection '{collection}' is embedded with model "
-                f"{row[0] or 'default'!r}; cannot add chunks embedded with "
-                f"{embed_model or 'default'!r} (DROP the collection to change models)"
-            )
+        if row is not None:
+            existing_model, existing_dim = row[0], row[1]
+            if existing_model != embed_model:
+                raise ValueError(
+                    f"Collection '{collection}' is embedded with model "
+                    f"{existing_model or 'default'!r}; cannot add chunks embedded with "
+                    f"{embed_model or 'default'!r} (DROP the collection to change models)"
+                )
+            if existing_dim is not None and embed_dim is not None and existing_dim != embed_dim:
+                raise ValueError(
+                    f"Collection '{collection}' has embedding dimension {existing_dim}; "
+                    f"cannot add chunks with dimension {embed_dim} "
+                    f"(DROP the collection to change embedding dimensions)"
+                )
         self._conn.execute(
             f"""
             CREATE TABLE IF NOT EXISTS "{tbl}" (
@@ -261,9 +278,16 @@ class DuckDBBackend:
             """
         )
         self._conn.execute(
-            f'INSERT OR IGNORE INTO "{_REGISTRY_TABLE}" (name, embed_model) VALUES (?, ?)',
-            [collection, embed_model],
+            f'INSERT OR IGNORE INTO "{_REGISTRY_TABLE}" (name, embed_model, embed_dim) '
+            "VALUES (?, ?, ?)",
+            [collection, embed_model, embed_dim],
         )
+        if row is not None and row[1] is None and embed_dim is not None:
+            self._conn.execute(
+                f'UPDATE "{_REGISTRY_TABLE}" SET embed_dim = ? '
+                "WHERE name = ? AND embed_dim IS NULL",
+                [embed_dim, collection],
+            )
         return tbl
 
     def collection_embed_model(self, collection: str) -> str | None:
@@ -273,6 +297,14 @@ class DuckDBBackend:
             f'SELECT embed_model FROM "{_REGISTRY_TABLE}" WHERE name = ?', [collection]
         ).fetchone()
         return row[0] if row else None
+
+    def collection_embed_dim(self, collection: str) -> int | None:
+        """Embedding dimension recorded at ingest (None if unknown or no such collection)."""
+        _validate_ident(collection)
+        row = self._conn.execute(
+            f'SELECT embed_dim FROM "{_REGISTRY_TABLE}" WHERE name = ?', [collection]
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
 
     def _collection_exists(self, collection: str) -> bool:
         _validate_ident(collection)
@@ -289,7 +321,16 @@ class DuckDBBackend:
         *,
         embed_model: str | None = None,
     ) -> int:
-        tbl = self._ensure_collection(collection, embed_model)
+        embed_dim: int | None = None
+        if chunks:
+            embed_dim = len(chunks[0].embedding)
+            for c in chunks[1:]:
+                if len(c.embedding) != embed_dim:
+                    raise ValueError(
+                        f"Inconsistent embedding dimensions in batch: expected {embed_dim}, "
+                        f"got {len(c.embedding)}"
+                    )
+        tbl = self._ensure_collection(collection, embed_model, embed_dim=embed_dim)
         if not chunks:
             return 0
         rows = [
@@ -374,6 +415,13 @@ class DuckDBBackend:
         if has_vec:
             if query_embedding is None:
                 raise ValueError(f"query_embedding is required for {search.kind} search")
+            expected_dim = self.collection_embed_dim(plan.collection)
+            if expected_dim is not None and len(query_embedding) != expected_dim:
+                raise ValueError(
+                    f"Embedding dimension mismatch for collection '{plan.collection}': "
+                    f"expected {expected_dim}, got {len(query_embedding)} "
+                    f"(check your embedding provider/model)"
+                )
             params = [[float(x) for x in query_embedding], *params]
         rows = self._conn.execute(sql, params).fetchall()
 

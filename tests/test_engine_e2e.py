@@ -11,6 +11,8 @@ from ragsql import (
     IngestResult,
     QueryResult,
 )
+from ragsql.backends import DuckDBBackend
+from ragsql.providers import MockEmbeddingProvider
 
 
 def _create_sample_docs(root: Path) -> Path:
@@ -483,3 +485,65 @@ def test_hybrid_cache_hits_only_on_exact_query(tmp_path: Path) -> None:
     assert isinstance(explain, ExplainResult)
     assert "exact query match" in [s.detail for s in explain.steps]
     engine.close()
+
+
+def test_hybrid_cache_hit_skips_query_embedding(tmp_path: Path) -> None:
+    _create_sample_docs(tmp_path)
+
+    class CountingEmbedder(MockEmbeddingProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def embed(self, texts: list[str], *, model: str | None = None) -> list[tuple[float, ...]]:
+            self.calls += 1
+            return super().embed(texts, model=model)
+
+    embedder = CountingEmbedder()
+    engine = Engine(embedder=embedder, base_dir=tmp_path)
+    engine.execute("INGEST FROM 'sample_docs/*.md' INTO docs;")
+    calls_after_ingest = embedder.calls
+
+    sql = "SELECT source FROM docs WHERE content HYBRID MATCH '연차 이월' LIMIT 2;"
+    first = engine.execute(sql)
+    assert isinstance(first, QueryResult) and first.cache_hit is False
+    assert embedder.calls == calls_after_ingest + 1
+
+    # Second identical HYBRID query hits exact cache without calling embedder.
+    second = engine.execute(sql)
+    assert isinstance(second, QueryResult) and second.cache_hit is True
+    assert embedder.calls == calls_after_ingest + 1
+
+    # EXPLAIN ANALYZE on cache hit should also not include EmbedQuery.
+    explained = engine.execute(f"EXPLAIN ANALYZE {sql}")
+    assert isinstance(explained, ExplainResult)
+    assert [s.name for s in explained.steps] == ["SemanticCacheLookup"]
+    assert embedder.calls == calls_after_ingest + 1
+    engine.close()
+
+
+def test_embed_dim_persisted_and_validated_across_providers(tmp_path: Path) -> None:
+    _create_sample_docs(tmp_path)
+    db_path = str(tmp_path / "rag.duckdb")
+
+    eng64 = Engine(
+        backend=DuckDBBackend(db_path),
+        embedder=MockEmbeddingProvider(dim=64),
+        base_dir=tmp_path,
+    )
+    eng64.execute("INGEST FROM 'sample_docs/*.md' INTO docs;")
+    eng64.close()
+
+    # Re-open the same DB with a 128-dim embedder -> clear ValueError on query & ingest.
+    eng128 = Engine(
+        backend=DuckDBBackend(db_path),
+        embedder=MockEmbeddingProvider(dim=128),
+        base_dir=tmp_path,
+    )
+    with pytest.raises(ValueError, match="expected 64, got 128"):
+        eng128.execute("SELECT source FROM docs WHERE content SIMILAR TO '연차';")
+    with pytest.raises(ValueError, match="expected 64, got 128"):
+        eng128.execute("SELECT source FROM docs WHERE content HYBRID MATCH '연차';")
+    with pytest.raises(ValueError, match="embedding dimension 64.*dimension 128"):
+        eng128.execute("INGEST FROM 'sample_docs/hr_leave.md' INTO docs;")
+    eng128.close()

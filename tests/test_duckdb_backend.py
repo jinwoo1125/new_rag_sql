@@ -325,4 +325,28 @@ def test_registry_migrates_old_database_file(tmp_path: Path) -> None:
     backend = DuckDBBackend(db)
     backend.upsert_chunks("c", _typed_chunks(), embed_model="small")
     assert backend.collection_embed_model("c") == "small"
+    assert backend.collection_embed_dim("c") == 3
+    backend.close()
+
+
+def test_registry_backfills_embed_dim_and_rejects_inconsistent_batch(tmp_path: Path) -> None:
+    db = str(tmp_path / "legacy_model.duckdb")
+    conn = duckdb.connect(db)
+    conn.execute(
+        'CREATE TABLE "_ragsql_collections" (name VARCHAR PRIMARY KEY, embed_model VARCHAR)'
+    )
+    conn.execute('INSERT INTO "_ragsql_collections" VALUES (\'c\', \'small\')')
+    conn.close()
+
+    backend = DuckDBBackend(db)
+    assert backend.collection_embed_dim("c") is None
+    backend.upsert_chunks("c", _typed_chunks(), embed_model="small")
+    assert backend.collection_embed_dim("c") == 3
+
+    mixed = [
+        ChunkRecord("m1", "d1", "a.md", "hello", (1.0, 0.0), {}),
+        ChunkRecord("m2", "d2", "b.md", "world", (1.0, 0.0, 0.0), {}),
+    ]
+    with pytest.raises(ValueError, match="Inconsistent embedding dimensions"):
+        backend.upsert_chunks("other", mixed)
     backend.close()

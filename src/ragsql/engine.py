@@ -345,10 +345,14 @@ class Engine:
         *,
         trace: list[ExplainStep] | None,
     ) -> tuple[QueryResult, list[SearchHit]]:
+        needs_embedding = plan.search is not None and plan.search.kind in ("similar", "hybrid")
+        uses_vec_cache = plan.search is not None and plan.search.kind == "similar"
         query_embedding: tuple[float, ...] | None = None
-        if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
+
+        def _embed_query() -> tuple[float, ...]:
+            assert plan.search is not None
             t0 = time.perf_counter()
-            query_embedding = self.embedder.embed(
+            vec = self.embedder.embed(
                 [plan.search.query],
                 model=self.backend.collection_embed_model(plan.collection),
             )[0]
@@ -362,11 +366,15 @@ class Engine:
                         output_count=1,
                     )
                 )
+            return vec
+
+        if uses_vec_cache:
+            query_embedding = _embed_query()
 
         scope_key = _select_cache_scope(plan)
         # Only SIMILAR TO matches by embedding similarity. KEYWORD/HYBRID scopes hold the
-        # normalized query and are looked up with embedding=None: exact matches only.
-        cache_embedding = query_embedding if plan.search and plan.search.kind == "similar" else None
+        # normalized query and are looked up with embedding=None before embedding the query.
+        cache_embedding = query_embedding if uses_vec_cache else None
         if plan.use_semantic_cache:
             t_cache = time.perf_counter()
             cached = self._cache.lookup(scope_key, cache_embedding)
@@ -398,6 +406,9 @@ class Engine:
                         duration_ms=_elapsed_ms(t_cache),
                     )
                 )
+
+        if needs_embedding and query_embedding is None:
+            query_embedding = _embed_query()
 
         t_ret = time.perf_counter()
         hits = self.backend.query(plan, query_embedding=query_embedding)
@@ -768,12 +779,16 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         ]
     if isinstance(plan, SelectPlan):
         steps: list[ExplainStep] = []
-        if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
+        needs_embedding = plan.search is not None and plan.search.kind in ("similar", "hybrid")
+        uses_vec_cache = plan.search is not None and plan.search.kind == "similar"
+        if uses_vec_cache:
             steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
         if plan.use_semantic_cache:
-            exact = plan.search is not None and plan.search.kind != "similar"
-            detail = "exact query match" if exact else "cosine >= threshold"
+            detail = "cosine >= threshold" if uses_vec_cache else "exact query match"
             steps.append(ExplainStep(name="SemanticCacheLookup", detail=detail))
+        if needs_embedding and not uses_vec_cache:
+            assert plan.search is not None
+            steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
         mode = plan.filter_mode or "none"
         search_kind = plan.search.kind if plan.search else "scan"
         steps.append(
