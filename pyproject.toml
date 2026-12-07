@@ -42,6 +42,10 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.9.0",
     "mcp>=2.0.0",
+    "pypdf>=5.0.0",
+]
+pdf = [
+    "pypdf>=5.0.0",
 ]
 
 [tool.hatch.build.targets.sdist]

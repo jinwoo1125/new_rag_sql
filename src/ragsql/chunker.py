@@ -1,11 +1,14 @@
-"""Document loader and sliding-window text chunker."""
+"""Document loaders (text, Markdown, HTML, JSONL, PDF, source code) and chunkers."""
 
 from __future__ import annotations
 
 import glob
 import hashlib
+import json
 import os
+import re
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 
 
@@ -58,6 +61,140 @@ def chunk_text(text: str, size: int = 500, overlap: int = 50) -> list[str]:
     return chunks
 
 
+CODE_SUFFIXES = frozenset(
+    (
+        ".py .js .jsx .ts .tsx .go .rs .java .kt .c .h .cc .cpp .hpp .cs .rb .php .swift .scala .sh"
+    ).split()
+)
+
+
+def _top_level_blocks(text: str) -> list[str]:
+    """Split source code where a blank line is followed by an unindented line.
+
+    That boundary starts a new top-level definition in most languages (def/class/func/...),
+    keeping decorators and doc comments with what follows them.
+    """
+    blocks: list[list[str]] = [[]]
+    prev_blank = False
+    for line in text.splitlines():
+        if prev_blank and line[:1] not in ("", " ", "\t") and blocks[-1]:
+            blocks.append([])
+        blocks[-1].append(line)
+        prev_blank = not line.strip()
+    return [b for b in ("\n".join(lines).strip() for lines in blocks) if b]
+
+
+def chunk_code(text: str, size: int = 500, overlap: int = 50) -> list[str]:
+    """Pack whole top-level blocks into chunks of at most `size` characters.
+
+    A block longer than `size` falls back to `chunk_text` (with `overlap`).
+    """
+    chunks: list[str] = []
+    buf = ""
+    for block in _top_level_blocks(text):
+        if len(block) > size:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            chunks.extend(chunk_text(block, size=size, overlap=overlap))
+        elif not buf:
+            buf = block
+        elif len(buf) + 2 + len(block) <= size:
+            buf = f"{buf}\n\n{block}"
+        else:
+            chunks.append(buf)
+            buf = block
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+class _HTMLText(HTMLParser):
+    _SKIP = frozenset({"script", "style", "noscript", "template", "head"})
+    _BLOCK = frozenset(
+        "p div br li tr h1 h2 h3 h4 h5 h6 section article header footer pre blockquote "
+        "table ul ol dt dd title".split()
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._SKIP:
+            self._skip += 1
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIP:
+            self._skip = max(self._skip - 1, 0)
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self.parts.append(data)
+
+
+def html_to_text(html: str) -> str:
+    """Visible text of an HTML document, one block element per line."""
+    parser = _HTMLText()
+    parser.feed(html)
+    parser.close()
+    lines = (re.sub(r"\s+", " ", line).strip() for line in "".join(parser.parts).splitlines())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def jsonl_records(text: str, name: str) -> list[str]:
+    """One text per JSONL record: its "text" or "content" string field, else the whole record."""
+    records: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name}: line {lineno} is not valid JSON ({exc.msg})") from exc
+        field = rec.get("text", rec.get("content")) if isinstance(rec, dict) else rec
+        records.append(field if isinstance(field, str) else json.dumps(rec, ensure_ascii=False))
+    return records
+
+
+def _pdf_text(path: Path) -> str:
+    try:
+        from pypdf import PdfReader
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "PDF ingest requires the 'pdf' extra: pip install 'ragsql[pdf]'"
+        ) from exc
+    try:
+        return "\n\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
+    except Exception as exc:  # pypdf raises many error types for malformed files
+        raise ValueError(f"Cannot read PDF {path.name!r}: {exc}") from exc
+
+
+def _load_pieces(path: Path, size: int, overlap: int) -> list[str]:
+    """Extract a file's text by its suffix and chunk it; unknown suffixes are read as UTF-8."""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return chunk_text(_pdf_text(path), size=size, overlap=overlap)
+    text = path.read_text(encoding="utf-8")
+    if suffix in (".html", ".htm"):
+        return chunk_text(html_to_text(text), size=size, overlap=overlap)
+    if suffix == ".jsonl":
+        # Chunk each record on its own so no chunk mixes two records.
+        return [
+            piece
+            for record in jsonl_records(text, path.name)
+            for piece in chunk_text(record, size=size, overlap=overlap)
+        ]
+    if suffix in CODE_SUFFIXES:
+        return chunk_code(text, size=size, overlap=overlap)
+    return chunk_text(text, size=size, overlap=overlap)
+
+
 def load_and_chunk(
     pattern: str,
     *,
@@ -67,7 +204,7 @@ def load_and_chunk(
     allow_outside_root: bool = False,
     max_file_bytes: int = 10 * 1024 * 1024,
 ) -> tuple[int, list[TextChunk]]:
-    """Load UTF-8 files matching a glob pattern and split them into deterministic chunks.
+    """Load files matching a glob pattern and split them into deterministic chunks.
 
     Unless `allow_outside_root` is set, every file must resolve (symlinks included) inside
     `base_dir` (default: the working directory).
@@ -99,9 +236,8 @@ def load_and_chunk(
             display_source = path.name
             doc_key = path.as_posix()
 
-        text = path.read_text(encoding="utf-8")
         doc_id = hashlib.sha256(doc_key.encode("utf-8")).hexdigest()[:12]
-        pieces = chunk_text(text, size=size, overlap=overlap)
+        pieces = _load_pieces(path, size, overlap)
         for idx, piece in enumerate(pieces):
             chunk_id = f"{doc_id}_{idx:04d}"
             chunks.append(

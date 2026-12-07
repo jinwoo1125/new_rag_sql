@@ -60,6 +60,8 @@
 pip install ragsql
 # MCP 서버 포함:
 pip install "ragsql[mcp]"
+# PDF 적재 포함:
+pip install "ragsql[pdf]"
 ```
 
 예제·벤치마크를 실행하거나 기여하려면 소스에서 설치하세요.
@@ -193,6 +195,18 @@ class MyReranker:  # implements ragsql.providers.RerankerProvider
 
 engine = Engine(reranker=MyReranker())
 ```
+
+### 지원 파일 형식
+
+`INGEST`는 확장자에 따라 읽는 방식을 고릅니다.
+
+| 확장자 | 읽는 방식 |
+| :--- | :--- |
+| `.md`, `.txt`, 그 밖의 UTF-8 텍스트 | 슬라이딩 윈도우 청크(문단·공백 경계 우선) |
+| `.html`, `.htm` | 화면에 보이는 텍스트만(`<script>`, `<style>`, `<head>` 제외), 블록 요소마다 한 줄 |
+| `.jsonl` | 한 줄이 레코드 하나: `"text"` 또는 `"content"` 문자열, 없으면 JSON 전체. 레코드마다 따로 청크를 나누므로 한 청크에 두 레코드가 섞이지 않음 |
+| `.pdf` | 페이지별 텍스트. `pip install "ragsql[pdf]"` 필요 |
+| 소스코드(`.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.c`, `.cpp` 등) | 최상위 블록(함수·클래스)을 통째로 `size`까지 묶음. `size`보다 긴 블록은 슬라이딩 윈도우로 분할 |
 
 ### 파일 접근 정책
 

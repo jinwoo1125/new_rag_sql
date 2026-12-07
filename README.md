@@ -60,6 +60,8 @@ Relational databases are fast and easy to reason about because developers declar
 pip install ragsql
 # with the MCP server:
 pip install "ragsql[mcp]"
+# with PDF ingest:
+pip install "ragsql[pdf]"
 ```
 
 To run the examples and benchmarks, or to contribute, install from source:
@@ -193,6 +195,18 @@ class MyReranker:  # implements ragsql.providers.RerankerProvider
 
 engine = Engine(reranker=MyReranker())
 ```
+
+### Supported File Formats
+
+`INGEST` picks a loader by file extension:
+
+| Extension | How it is read |
+| :--- | :--- |
+| `.md`, `.txt`, any other UTF-8 text | Sliding-window chunks (prefers paragraph and whitespace breaks) |
+| `.html`, `.htm` | Visible text only (`<script>`, `<style>`, `<head>` dropped), one line per block element |
+| `.jsonl` | One record per line: its `"text"` or `"content"` string, else the whole JSON. Records are chunked separately, so no chunk mixes two records |
+| `.pdf` | Text of each page; needs `pip install "ragsql[pdf]"` |
+| Source code (`.py`, `.js`, `.ts`, `.go`, `.rs`, `.java`, `.c`, `.cpp`, ...) | Whole top-level blocks (functions, classes) packed up to `size`; a block longer than `size` falls back to sliding windows |
 
 ### File Access Policy
 

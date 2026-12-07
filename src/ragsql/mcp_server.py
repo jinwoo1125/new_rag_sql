@@ -19,6 +19,8 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
   [WITH METADATA (key = 'value', ...)]
   Paths resolve against the server's working directory and must stay inside it
   (absolute paths, '..' and symlinks leading outside it are rejected).
+  Formats: .md/.txt (and any UTF-8 text), .html, .jsonl (one record = "text"/"content" field),
+  .pdf (needs the 'pdf' extra), and source code (chunked by top-level definitions).
 - SELECT <columns | *> FROM <collection> [WHERE <filters> AND <search>] [ORDER BY <col> [DESC]]
   [LIMIT n] [RERANK TOP k]
   Columns: chunk_id, doc_id, source, content, SCORE() [AS alias], or any metadata key.
