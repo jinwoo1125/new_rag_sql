@@ -359,6 +359,46 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 
 > **결과**: 콜드 질의에서 옵티마이저는 **1.25배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **11.05배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
 
+### 3. 규모별 벤치마크 (Scale Benchmark: 1k / 10k / 50k 청크)
+
+```bash
+uv run python benchmarks/run_scale.py            # 약 1분, 오프라인, mock 프로바이더
+uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
+```
+
+측정 기기: **Apple M6 (12코어), RAM 24 GB, macOS (Darwin 27.2), Python 3.12.16, DuckDB 2.0.1**, 1회 실행. 코퍼스는 `run_eval.py`의 것을 distractor 수만 늘려 사용했습니다. 각 칸은 질의 30개(평가 질의 10개 x 3회), `LIMIT 20`, `optimize=False`라 시맨틱 캐시는 적중하지 않습니다. `optimize=False`에서는 메타데이터 필터(`category = ...`, 전체의 약 1/5)가 **postfilter**로 동작해 모든 행을 가져온 뒤 Python에서 거릅니다. 마지막 열은 옵티마이저의 **prefilter** 계획을 백엔드에서 직접 실행한 값(필터가 DuckDB `WHERE`에 들어감, 파싱·질의 임베딩·캐시 제외)이라 `Engine.execute` 열과 그대로 비교할 수는 없습니다.
+
+| Chunks | Mock embed | Upsert |
+| ---: | ---: | ---: |
+| 1,000 | 0.03 s | 0.14 s |
+| 10,000 | 0.27 s | 1.41 s |
+| 50,000 | 1.41 s | 7.30 s |
+
+| Chunks | Search | 필터 없음 avg / p95 | Postfilter avg / p95 | 백엔드 prefilter avg / p95 |
+| ---: | :--- | ---: | ---: | ---: |
+| 1,000 | `SIMILAR TO` | 2.8 / 3.7 ms | 2.3 / 2.3 ms | 0.8 / 0.9 ms |
+| 1,000 | `KEYWORD MATCH` | 6.6 / 8.4 ms | 2.5 / 2.6 ms | 1.4 / 1.5 ms |
+| 1,000 | `HYBRID MATCH` | 7.3 / 9.2 ms | 3.2 / 3.3 ms | 1.7 / 1.8 ms |
+| 10,000 | `SIMILAR TO` | 22.7 / 25.0 ms | 23.2 / 31.9 ms | 5.9 / 8.2 ms |
+| 10,000 | `KEYWORD MATCH` | 69.1 / 78.8 ms | 25.1 / 27.5 ms | 13.7 / 16.2 ms |
+| 10,000 | `HYBRID MATCH` | 72.9 / 76.5 ms | 29.4 / 31.8 ms | 15.4 / 17.7 ms |
+| 50,000 | `SIMILAR TO` | 118.1 / 124.0 ms | 103.3 / 130.0 ms | 30.2 / 34.7 ms |
+| 50,000 | `KEYWORD MATCH` | 383.0 / 393.7 ms | 141.2 / 146.4 ms | 76.4 / 104.8 ms |
+| 50,000 | `HYBRID MATCH` | 395.0 / 408.0 ms | 151.4 / 156.4 ms | 82.0 / 87.3 ms |
+
+50k에서 시간이 쓰이는 곳(행마다 질의 1개를 `cProfile`로 측정, `Engine.execute` 대비 비율. 프로파일러는 C보다 Python 쪽을 부풀려 보이게 합니다):
+
+| Search | Filter | DuckDB fetch | 결과 생성 (`_row_to_hit` + `replace`) | Postfilter | BM25 (Python) | 기타 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `SIMILAR TO` | none | 13% | 77% | – | – | 10% |
+| `SIMILAR TO` | postfilter | 13% | 54% | 23% | – | 10% |
+| `KEYWORD MATCH` | none | 2% | 25% | – | 68% | 5% |
+| `KEYWORD MATCH` | postfilter | 7% | 47% | 14% | 27% | 5% |
+| `HYBRID MATCH` | none | 4% | 23% | – | 68% | 5% |
+| `HYBRID MATCH` | postfilter | 9% | 36% | 16% | 32% | 7% |
+
+> **결과**: 지연 시간은 컬렉션 크기에 비례해 늘어납니다. DuckDB 자체의 스캔과 코사인 계산은 작은 비중이고, 대부분은 가져온 **모든** 행에 대해 Python에서 하는 일입니다. `LIMIT` 적용 전에 행마다 `SearchHit`을 만들고(메타데이터 `json.loads` 포함), BM25를 위해 모든 문서를 토큰화합니다. 점수 정규화와 합치기는 무시할 만한 수준입니다.
+
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 
 ---

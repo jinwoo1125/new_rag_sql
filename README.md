@@ -359,6 +359,46 @@ Each mode runs the 10 distinct queries once on its own fresh engine, so the sema
 
 > **Result**: on cold queries the optimizer is **1.25x faster**; repeated queries are served from the semantic cache **11.05x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
 
+### 3. Scale Benchmark (1k / 10k / 50k chunks)
+
+```bash
+uv run python benchmarks/run_scale.py            # ~1 minute, offline, mock providers
+uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
+```
+
+Measured on **Apple M6 (12 cores), 24 GB RAM, macOS (Darwin 27.2), Python 3.12.16, DuckDB 2.0.1**, single run. The corpus is `run_eval.py`'s, grown with more distractors. Each cell is 30 queries (the 10 evaluation queries x 3) with `LIMIT 20` and `optimize=False`, so the semantic cache never hits. Under `optimize=False` a metadata filter (`category = ...`, about 1/5 of rows) is a **postfilter**: every row is fetched and then filtered in Python. The last column runs the optimizer's **prefilter** plan straight on the backend (filter in the DuckDB `WHERE`; no parse, query embedding or cache), so it is not directly comparable with the `Engine.execute` columns.
+
+| Chunks | Mock embed | Upsert |
+| ---: | ---: | ---: |
+| 1,000 | 0.03 s | 0.14 s |
+| 10,000 | 0.27 s | 1.41 s |
+| 50,000 | 1.41 s | 7.30 s |
+
+| Chunks | Search | No filter avg / p95 | Postfilter avg / p95 | Backend prefilter avg / p95 |
+| ---: | :--- | ---: | ---: | ---: |
+| 1,000 | `SIMILAR TO` | 2.8 / 3.7 ms | 2.3 / 2.3 ms | 0.8 / 0.9 ms |
+| 1,000 | `KEYWORD MATCH` | 6.6 / 8.4 ms | 2.5 / 2.6 ms | 1.4 / 1.5 ms |
+| 1,000 | `HYBRID MATCH` | 7.3 / 9.2 ms | 3.2 / 3.3 ms | 1.7 / 1.8 ms |
+| 10,000 | `SIMILAR TO` | 22.7 / 25.0 ms | 23.2 / 31.9 ms | 5.9 / 8.2 ms |
+| 10,000 | `KEYWORD MATCH` | 69.1 / 78.8 ms | 25.1 / 27.5 ms | 13.7 / 16.2 ms |
+| 10,000 | `HYBRID MATCH` | 72.9 / 76.5 ms | 29.4 / 31.8 ms | 15.4 / 17.7 ms |
+| 50,000 | `SIMILAR TO` | 118.1 / 124.0 ms | 103.3 / 130.0 ms | 30.2 / 34.7 ms |
+| 50,000 | `KEYWORD MATCH` | 383.0 / 393.7 ms | 141.2 / 146.4 ms | 76.4 / 104.8 ms |
+| 50,000 | `HYBRID MATCH` | 395.0 / 408.0 ms | 151.4 / 156.4 ms | 82.0 / 87.3 ms |
+
+Where the time goes at 50k (one `cProfile`d query per row, share of `Engine.execute`; the profiler inflates Python relative to C):
+
+| Search | Filter | DuckDB fetch | Result build (`_row_to_hit` + `replace`) | Postfilter | BM25 (Python) | Other |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `SIMILAR TO` | none | 13% | 77% | – | – | 10% |
+| `SIMILAR TO` | postfilter | 13% | 54% | 23% | – | 10% |
+| `KEYWORD MATCH` | none | 2% | 25% | – | 68% | 5% |
+| `KEYWORD MATCH` | postfilter | 7% | 47% | 14% | 27% | 5% |
+| `HYBRID MATCH` | none | 4% | 23% | – | 68% | 5% |
+| `HYBRID MATCH` | postfilter | 9% | 36% | 16% | 32% | 7% |
+
+> **Result**: latency grows linearly with the collection. DuckDB's own scan and cosine scoring is a small share; most of the time is Python work done for **every** fetched row: building a `SearchHit` (incl. `json.loads` of the metadata) before `LIMIT` is applied, and tokenizing every document for BM25. Score normalization and fusion are negligible.
+
 Ran it with Ollama or another real model? Please share your numbers in the [Community Benchmarks thread (#17)](https://github.com/jinwoo1125/ragsql/issues/17).
 
 ---
