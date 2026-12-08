@@ -189,3 +189,29 @@ def test_metric_functions(hard_eval: ModuleType) -> None:
     got = (1 / 1.584962500721156 + 1 / 2.321928094887362) / ideal
     assert hard_eval.ndcg_at(ranked, rel, 5) == pytest.approx(got)
     assert hard_eval.ndcg_at(["r1"], ("r1",), 5) == 1.0
+
+
+def test_default_run_has_no_expand_window_section(run: dict[str, Any]) -> None:
+    assert "expand_window" not in run  # opt-in: the default schema is unchanged
+
+
+def test_expand_window_coverage(hard_eval: ModuleType, tmp_path: Path) -> None:
+    out = tmp_path / "hard_eval.json"
+    hard_eval.main(["--distractors", "3", "--expand-window", "--json-out", str(out)])
+    cov = json.loads(out.read_text(encoding="utf-8"))["expand_window"]
+    assert len(cov) == len(hard_eval.EXPAND_LIMITS) * len(hard_eval.EXPAND_WINDOWS)
+    for limit in hard_eval.EXPAND_LIMITS:
+        runs = [cov[f"limit={limit}, window={w or 'none'}"] for w in hard_eval.EXPAND_WINDOWS]
+        for m in runs:
+            assert m["queries"] == len(hard_eval.MULTI_CHUNK_CASES)
+            assert 0.0 <= m["full_coverage_rate"] <= m["coverage"] <= 1.0
+            assert m["avg_rows"] <= limit
+        # A wider window only adds text around the same seeds: coverage never drops.
+        coverage = [m["coverage"] for m in runs]
+        assert coverage == sorted(coverage)
+        assert runs[0]["avg_rows"] == limit  # no expansion, no merging
+        assert [m["avg_chars"] for m in runs] == sorted(m["avg_chars"] for m in runs)
+    assert (
+        cov[f"limit={hard_eval.K}, window=2"]["coverage"]
+        > cov[f"limit={hard_eval.K}, window=none"]["coverage"]
+    )

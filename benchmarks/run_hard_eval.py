@@ -679,6 +679,83 @@ def run_benchmark(
     return result
 
 
+# --- optional: EXPAND WINDOW coverage on the multi_chunk bucket (--expand-window) ----------
+
+EXPAND_WINDOWS: tuple[int | None, ...] = (None, 1, 2)
+EXPAND_LIMITS = (1, 3, K)
+
+
+def _expand_sql(case: HardCase, limit: int, window: int | None) -> str:
+    expand = f" EXPAND WINDOW {window}" if window is not None else ""
+    return (
+        f"SELECT chunk_id, content FROM bench WHERE content HYBRID MATCH '{case.query}' "
+        f"(vector_weight = 0.6, bm25_weight = 0.4) LIMIT {limit}{expand}"
+    )
+
+
+def run_expand_coverage(
+    embedder: EmbeddingProvider,
+    reranker: RerankerProvider,
+    distractors: int,
+    *,
+    cases: Sequence[HardCase] = MULTI_CHUNK_CASES,
+) -> dict[str, Any]:
+    """Answer-text coverage of Hybrid (0.6/0.4) LIMIT k with no / 1 / 2 EXPAND WINDOW.
+
+    A merged row keeps its seed's chunk_id, so chunk-id recall cannot see what expansion
+    adds. Coverage is measured on text instead: the share of a case's relevant chunk texts
+    found in the returned content (all rows joined), averaged over cases. Cost is the number
+    of returned rows and characters.
+    """
+    texts = {_cid(d.doc_id, i): t for d in ALL_DOCS for i, t in enumerate(d.chunks)}
+    engine = _fresh_engine(build_corpus(embedder, distractors), embedder, reranker)
+    out: dict[str, Any] = {}
+    for limit in EXPAND_LIMITS:
+        for window in EXPAND_WINDOWS:
+            covered, full, rows, chars = [], 0, 0, 0
+            for case in cases:
+                res = engine.execute(_expand_sql(case, limit, window), optimize=False)
+                assert isinstance(res, QueryResult)
+                joined = "\n\n".join(str(r["content"]) for r in res.rows)
+                hit = sum(texts[c] in joined for c in case.relevant)
+                covered.append(hit / len(case.relevant))
+                full += hit == len(case.relevant)
+                rows += len(res.rows)
+                chars += len(joined)
+            out[f"limit={limit}, window={window or 'none'}"] = {
+                "limit": limit,
+                "window": window,
+                "queries": len(cases),
+                "coverage": statistics.fmean(covered),
+                "full_coverage_rate": full / len(cases),
+                "avg_rows": rows / len(cases),
+                "avg_chars": chars / len(cases),
+            }
+    engine.close()
+    return out
+
+
+def print_expand_report(coverage: dict[str, Any]) -> None:
+    print(
+        "\n=== Experiment 3: EXPAND WINDOW on multi_chunk "
+        "(Hybrid 0.6/0.4, no filter, optimizer=OFF) ==="
+    )
+    print(
+        "Coverage = share of each case's relevant chunk texts present in the returned content; "
+        "Full = cases with every relevant chunk covered."
+    )
+    print(
+        "| LIMIT | EXPAND WINDOW | Coverage | Full | Avg rows | Avg chars |\n"
+        "| ---: | :--- | ---: | ---: | ---: | ---: |"
+    )
+    for m in coverage.values():
+        window = "-" if m["window"] is None else str(m["window"])
+        print(
+            f"| {m['limit']} | {window} | {m['coverage']:.2f} | {m['full_coverage_rate']:.2f} | "
+            f"{m['avg_rows']:.2f} | {m['avg_chars']:.0f} |"
+        )
+
+
 def print_report(result: dict[str, Any], *, provider: str, reranker: str) -> None:
     meta = result["meta"]
     bq = meta["bucket_queries"]
@@ -778,6 +855,12 @@ def main(argv: list[str] | None = None) -> None:
         "--distractors", type=int, default=30, help="Distractor chunks per category (default 30)."
     )
     parser.add_argument("--json-out", type=Path, help="Also write the results as JSON here.")
+    parser.add_argument(
+        "--expand-window",
+        action="store_true",
+        help="Also measure EXPAND WINDOW coverage on the multi_chunk bucket "
+        "(adds an 'expand_window' key to the JSON).",
+    )
     args = parser.parse_args(argv)
     if args.provider == "mock" and (args.embed_model or args.base_url):
         parser.error("--embed-model/--base-url need --provider ollama or openai")
@@ -801,7 +884,11 @@ def main(argv: list[str] | None = None) -> None:
             "mock_reranker": args.reranker == "mock",
         }
     )
+    if args.expand_window:
+        result["expand_window"] = run_expand_coverage(embedder, reranker, args.distractors)
     print_report(result, provider=args.provider, reranker=args.reranker)
+    if args.expand_window:
+        print_expand_report(result["expand_window"])
     if args.json_out is not None:
         args.json_out.write_text(
             json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",

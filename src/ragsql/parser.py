@@ -236,6 +236,9 @@ class _AstTransformer(Transformer[Token, Any]):
             top_k = int(str(items[0]))
         return ("rerank", RerankClause(top_k=top_k, model=model))
 
+    def expand_clause(self, items: list[Any]) -> tuple[str, ScalarValue]:
+        return ("expand", items[0])
+
     def select_stmt(self, items: list[Any]) -> SelectStatement:
         projections: tuple[Projection, ...] = items[0]
         collection = str(items[1])
@@ -243,6 +246,7 @@ class _AstTransformer(Transformer[Token, Any]):
         order_by: OrderBy | None = None
         limit: int | None = None
         rerank: RerankClause | None = None
+        expand_window: ScalarValue | None = None
 
         for tag, value in items[2:]:
             if tag == "where":
@@ -253,6 +257,8 @@ class _AstTransformer(Transformer[Token, Any]):
                 limit = value
             elif tag == "rerank":
                 rerank = value
+            elif tag == "expand":
+                expand_window = value
 
         return SelectStatement(
             projections=projections,
@@ -261,6 +267,7 @@ class _AstTransformer(Transformer[Token, Any]):
             order_by=order_by,
             limit=limit,
             rerank=rerank,
+            expand_window=expand_window,
         )
 
     # --- ASK ---

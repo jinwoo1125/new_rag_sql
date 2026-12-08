@@ -316,6 +316,7 @@ class Engine:
                 content=chunk.content,
                 embedding=vec,
                 metadata=dict(plan.metadata),
+                chunk_index=chunk.index,
             )
             for chunk, vec in zip(text_chunks, vectors, strict=True)
         ]
@@ -437,6 +438,23 @@ class Engine:
         rerank_skipped = False
         if plan.rerank is not None and plan.search is not None:
             hits, rerank_skipped = self._apply_rerank(plan, hits, trace=trace)
+        if plan.expand_window is not None:
+            # On the final seeds (after LIMIT and RERANK), before ORDER BY: a merged span keeps
+            # its best retrieval/rerank-ranked seed. No seeds, no backend call.
+            t_expand = time.perf_counter()
+            seeds = len(hits)
+            if hits:
+                hits = self.backend.expand_window(plan.collection, hits, plan.expand_window)
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name="ExpandWindow",
+                        detail=f"window={plan.expand_window}",
+                        duration_ms=_elapsed_ms(t_expand),
+                        input_count=seeds,
+                        output_count=len(hits),
+                    )
+                )
         if plan.order_by is not None:
             t_order = time.perf_counter()
             hits = order_hits(plan, hits)
@@ -715,6 +733,7 @@ def _select_cache_scope(plan: SelectPlan) -> str:
             plan.rerank,
             plan.order_by,
             plan.projections,
+            plan.expand_window,
         )
     )
 
@@ -827,6 +846,8 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
                     detail=f"model={plan.rerank.model or 'default'}, top_k={plan.rerank.top_k}",
                 )
             )
+        if plan.expand_window is not None:
+            steps.append(ExplainStep(name="ExpandWindow", detail=f"window={plan.expand_window}"))
         if plan.order_by is not None:
             steps.append(ExplainStep(name="OrderBy", detail=_order_by_detail(plan)))
         steps.append(ExplainStep(name="Project", detail="Format output columns"))

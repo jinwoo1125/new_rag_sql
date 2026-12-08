@@ -20,7 +20,7 @@ chunk_clause: "CHUNK"i "BY"i "(" kv_list ")"
 embed_clause: "EMBED"i "USING"i STRING
 metadata_clause: "WITH"i "METADATA"i "(" kv_list ")"
 
-select_stmt: "SELECT"i projection_list "FROM"i IDENT where_clause? order_clause? limit_clause? rerank_clause?
+select_stmt: "SELECT"i projection_list "FROM"i IDENT where_clause? order_clause? limit_clause? rerank_clause? expand_clause?
 
 projection_list: star_proj
                | projection ("," projection)*
@@ -53,6 +53,9 @@ order_dir: "ASC"i -> asc_dir
 limit_clause: "LIMIT"i INT
 
 rerank_clause: "RERANK"i ("BY"i STRING)? "TOP"i INT
+
+// Any literal, so 0, 1.5, TRUE or '2' reach the planner and fail there with a PlanError.
+expand_clause: "EXPAND"i "WINDOW"i literal
 
 ask_stmt: "ASK"i STRING "WITH"i "CONTEXT"i "(" select_stmt ")" model_clause? citations_flag?
 model_clause: "USING"i "MODEL"i STRING
