@@ -34,6 +34,8 @@ _BM25_INDEX_VERSION = 1
 # With this few candidates, re-tokenizing them is cheaper than a postings lookup (whose
 # cost follows how common the query terms are in the whole collection).
 _BM25_POSTINGS_MIN_CANDIDATES = 200
+# Columns of a full row, in the order _row_to_hit expects.
+_FULL_COLUMNS = "chunk_id, doc_id, source, content, metadata"
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
     "=": operator.eq,
     "!=": operator.ne,
@@ -760,17 +762,21 @@ class DuckDBBackend:
 
         Stage-1 rows are (chunk_id, [vec_score,] bm25_len) in table-scan order, so scores,
         BM25 statistics, hybrid normalization and tie order are exactly the full-scan ones.
+        The Python-BM25 fallback has to read every candidate's content anyway, so it reads
+        the full rows once and skips stage 2: two statements in total, not three.
         """
         search = plan.search
         assert search is not None and plan.candidate_limit is not None
         chunk_ids = [str(r[0]) for r in rows]
         lengths = [r[-1] for r in rows]
 
+        full_rows: dict[str, tuple[Any, ...]] | None = None
         if len(rows) < _BM25_POSTINGS_MIN_CANDIDATES or None in lengths:
             # Few candidates (re-tokenizing is cheaper) or rows written by an older ragsql
-            # without a token count: fetch the candidates' content, in candidate order.
-            content = self._fetch_by_chunk_ids(plan.collection, "chunk_id, content", chunk_ids)
-            bm25 = _bm25_scores(search.query, [str(content[cid][1]) for cid in chunk_ids])
+            # without a token count: fetch the candidates' full rows once, re-tokenize their
+            # content in candidate order, and build the hits from the same rows.
+            full_rows = self._fetch_by_chunk_ids(plan.collection, _FULL_COLUMNS, chunk_ids)
+            bm25 = _bm25_scores(search.query, [str(full_rows[cid][3]) for cid in chunk_ids])
         else:
 
             def fetch_postings(terms: list[str]) -> list[tuple[str, str, int]]:
@@ -802,11 +808,11 @@ class DuckDBBackend:
             order = sorted(range(len(rows)), key=scores.__getitem__, reverse=True)
         else:
             order = heapq.nlargest(k, range(len(rows)), key=scores.__getitem__)
-        winners = self._fetch_by_chunk_ids(
-            plan.collection,
-            "chunk_id, doc_id, source, content, metadata",
-            [chunk_ids[i] for i in order],
-        )
+        winners = full_rows
+        if winners is None:  # stage 2: only the top k rows in full
+            winners = self._fetch_by_chunk_ids(
+                plan.collection, _FULL_COLUMNS, [chunk_ids[i] for i in order]
+            )
         return [self._row_to_hit(winners[chunk_ids[i]], score=scores[i]) for i in order]
 
     def _row_to_hit(self, row: tuple[Any, ...], score: float) -> SearchHit:
