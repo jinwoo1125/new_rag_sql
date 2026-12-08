@@ -75,6 +75,7 @@ class StorageBackend(Protocol):
         chunks: Sequence[ChunkRecord],
         *,
         embed_model: str | None = None,
+        replace_doc_ids: Sequence[str] = (),
     ) -> int: ...
 
     def collection_embed_model(self, collection: str) -> str | None: ...

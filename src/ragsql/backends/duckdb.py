@@ -449,7 +449,14 @@ class DuckDBBackend:
         chunks: Sequence[ChunkRecord],
         *,
         embed_model: str | None = None,
+        replace_doc_ids: Sequence[str] = (),
     ) -> int:
+        """Insert chunks, replacing every chunk of their documents and of `replace_doc_ids`.
+
+        `replace_doc_ids` names documents that were re-read but produced no chunks (e.g. a
+        file emptied since the last ingest): their old chunks are deleted too. Everything,
+        including creating a new collection, happens in one transaction.
+        """
         embed_dim: int | None = None
         if chunks:
             embed_dim = len(chunks[0].embedding)
@@ -459,9 +466,6 @@ class DuckDBBackend:
                         f"Inconsistent embedding dimensions in batch: expected {embed_dim}, "
                         f"got {len(c.embedding)}"
                     )
-        tbl = self._ensure_collection(collection, embed_model, embed_dim=embed_dim)
-        if not chunks:
-            return 0
         ids, docs, terms, tfs, lengths = _postings_rows(
             [(c.chunk_id, c.doc_id, c.content) for c in chunks]
         )
@@ -477,39 +481,45 @@ class DuckDBBackend:
             )
             for c, n_tokens in zip(chunks, lengths, strict=True)
         ]
-        doc_ids = sorted({c.doc_id for c in chunks})
+        doc_ids = sorted({c.doc_id for c in chunks} | set(replace_doc_ids))
         doc_placeholders = ", ".join("?" for _ in doc_ids)
         postings = _postings_table(collection)
-        indexed = self._bm25_indexed(collection)
-        if indexed:
-            # An older ragsql writing to this file leaves rows without a token count or
-            # postings; reindex the whole collection once to heal it.
-            missing = self._conn.execute(
-                f'SELECT COUNT(*) FROM "{tbl}" WHERE bm25_len IS NULL'
-            ).fetchone()
-            indexed = missing is None or missing[0] == 0
-        was_empty = False
         # Re-ingesting a document replaces all of its chunks (and postings), so a shrunken
-        # file leaves no stale tail; one transaction so a failed insert loses nothing.
+        # or emptied file leaves no stale tail. One transaction, including the collection's
+        # creation and registry row, so a failed upsert leaves nothing behind.
         self._conn.begin()
         try:
+            tbl = self._ensure_collection(collection, embed_model, embed_dim=embed_dim)
+            if not doc_ids:
+                self._conn.commit()
+                return 0
+            indexed = self._bm25_indexed(collection)
+            if indexed:
+                # An older ragsql writing to this file leaves rows without a token count or
+                # postings; reindex the whole collection once to heal it.
+                missing = self._conn.execute(
+                    f'SELECT COUNT(*) FROM "{tbl}" WHERE bm25_len IS NULL'
+                ).fetchone()
+                indexed = missing is None or missing[0] == 0
             self._conn.execute(
                 f'CREATE TABLE IF NOT EXISTS "{postings}" ('
                 "chunk_id VARCHAR NOT NULL, doc_id VARCHAR NOT NULL, "
                 "term VARCHAR NOT NULL, tf INTEGER NOT NULL)"
             )
             self._conn.execute(f'DELETE FROM "{tbl}" WHERE doc_id IN ({doc_placeholders})', doc_ids)
+            was_empty = False
             if not indexed:
                 count_row = self._conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
                 was_empty = count_row is not None and count_row[0] == 0
-            self._conn.executemany(
-                f"""
-                INSERT INTO "{tbl}"
-                (chunk_id, doc_id, source, content, embedding, metadata, bm25_len)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
+            if rows:
+                self._conn.executemany(
+                    f"""
+                    INSERT INTO "{tbl}"
+                    (chunk_id, doc_id, source, content, embedding, metadata, bm25_len)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
             if indexed:
                 self._conn.execute(
                     f'DELETE FROM "{postings}" WHERE doc_id IN ({doc_placeholders})', doc_ids

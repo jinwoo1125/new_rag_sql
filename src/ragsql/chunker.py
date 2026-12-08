@@ -157,7 +157,11 @@ def jsonl_records(text: str, name: str) -> list[str]:
             rec = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"{name}: line {lineno} is not valid JSON ({exc.msg})") from exc
-        field = rec.get("text", rec.get("content")) if isinstance(rec, dict) else rec
+        field = rec
+        if isinstance(rec, dict):
+            # A null or non-string "text" falls back to "content" (not the whole record).
+            text_field = rec.get("text")
+            field = text_field if isinstance(text_field, str) else rec.get("content")
         records.append(field if isinstance(field, str) else json.dumps(rec, ensure_ascii=False))
     return records
 
@@ -206,6 +210,33 @@ def load_and_chunk(
 ) -> tuple[int, list[TextChunk]]:
     """Load files matching a glob pattern and split them into deterministic chunks.
 
+    Returns the number of matched files and the chunks; see `load_documents`.
+    """
+    doc_ids, chunks = load_documents(
+        pattern,
+        size=size,
+        overlap=overlap,
+        base_dir=base_dir,
+        allow_outside_root=allow_outside_root,
+        max_file_bytes=max_file_bytes,
+    )
+    return len(doc_ids), chunks
+
+
+def load_documents(
+    pattern: str,
+    *,
+    size: int = 500,
+    overlap: int = 50,
+    base_dir: Path | None = None,
+    allow_outside_root: bool = False,
+    max_file_bytes: int = 10 * 1024 * 1024,
+) -> tuple[list[str], list[TextChunk]]:
+    """Like `load_and_chunk`, but returns the doc_id of every matched file.
+
+    A file that yields no chunks (empty or whitespace-only) still has its doc_id listed, so
+    re-ingesting it can delete the chunks it had before.
+
     Unless `allow_outside_root` is set, every file must resolve (symlinks included) inside
     `base_dir` (default: the working directory).
     """
@@ -218,6 +249,7 @@ def load_and_chunk(
     if not matched:
         raise FileNotFoundError(f"No files matched pattern: {pattern!r}")
 
+    doc_ids: list[str] = []
     chunks: list[TextChunk] = []
     for raw_path in matched:
         path = Path(raw_path).resolve()
@@ -237,6 +269,7 @@ def load_and_chunk(
             doc_key = path.as_posix()
 
         doc_id = hashlib.sha256(doc_key.encode("utf-8")).hexdigest()[:12]
+        doc_ids.append(doc_id)
         pieces = _load_pieces(path, size, overlap)
         for idx, piece in enumerate(pieces):
             chunk_id = f"{doc_id}_{idx:04d}"
@@ -249,4 +282,4 @@ def load_and_chunk(
                     index=idx,
                 )
             )
-    return len(matched), chunks
+    return doc_ids, chunks

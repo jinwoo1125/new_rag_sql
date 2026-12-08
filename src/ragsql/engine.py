@@ -13,7 +13,7 @@ from typing import Any, TypeAlias
 from ragsql.ast import ColumnExpr, ScoreExpr
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
 from ragsql.backends.base import order_hits
-from ragsql.chunker import load_and_chunk
+from ragsql.chunker import load_documents
 from ragsql.parser import parse
 from ragsql.planner import (
     AskPlan,
@@ -272,7 +272,7 @@ class Engine:
         trace: list[ExplainStep] | None,
     ) -> IngestResult:
         t0 = time.perf_counter()
-        file_count, text_chunks = load_and_chunk(
+        doc_ids, text_chunks = load_documents(
             plan.source,
             size=plan.chunk_size,
             overlap=plan.chunk_overlap,
@@ -286,7 +286,7 @@ class Engine:
                     detail=f"source={plan.source!r}, size={plan.chunk_size}, "
                     f"overlap={plan.chunk_overlap}",
                     duration_ms=_elapsed_ms(t0),
-                    input_count=file_count,
+                    input_count=len(doc_ids),
                     output_count=len(text_chunks),
                 )
             )
@@ -319,7 +319,16 @@ class Engine:
             )
             for chunk, vec in zip(text_chunks, vectors, strict=True)
         ]
-        inserted = self.backend.upsert_chunks(plan.collection, records, embed_model=model)
+        # A matched file that now yields no chunks still replaces its old chunks. The
+        # keyword is only passed when needed, so StorageBackend implementations written
+        # before it existed keep working for every other ingest.
+        emptied = sorted(set(doc_ids) - {c.doc_id for c in text_chunks})
+        if emptied:
+            inserted = self.backend.upsert_chunks(
+                plan.collection, records, embed_model=model, replace_doc_ids=emptied
+            )
+        else:
+            inserted = self.backend.upsert_chunks(plan.collection, records, embed_model=model)
         self._cache.invalidate_collection(plan.collection)
         if trace is not None:
             trace.append(
@@ -334,7 +343,7 @@ class Engine:
 
         return IngestResult(
             collection=plan.collection,
-            files_loaded=file_count,
+            files_loaded=len(doc_ids),
             chunks_inserted=inserted,
             embed_model=embed_model,
         )
