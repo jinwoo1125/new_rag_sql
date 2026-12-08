@@ -370,34 +370,45 @@ Measured on **Apple M6 (12 cores), 24 GB RAM, macOS (Darwin 27.2), Python 3.12.1
 
 | Chunks | Mock embed | Upsert |
 | ---: | ---: | ---: |
-| 1,000 | 0.03 s | 0.15 s |
-| 10,000 | 0.27 s | 1.43 s |
-| 50,000 | 1.33 s | 7.58 s |
+| 1,000 | 0.03 s | 0.18 s |
+| 10,000 | 0.27 s | 1.75 s |
+| 50,000 | 1.34 s | 8.94 s |
 
 | Chunks | Search | No filter avg / p95 | Postfilter avg / p95 | Backend prefilter avg / p95 |
 | ---: | :--- | ---: | ---: | ---: |
-| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.5 ms | 0.6 / 0.7 ms |
-| 1,000 | `KEYWORD MATCH` | 5.1 / 5.3 ms | 2.5 / 2.6 ms | 1.2 / 1.4 ms |
-| 1,000 | `HYBRID MATCH` | 6.0 / 6.6 ms | 3.1 / 3.2 ms | 1.5 / 1.5 ms |
-| 10,000 | `SIMILAR TO` | 8.2 / 8.7 ms | 18.9 / 22.8 ms | 3.0 / 3.2 ms |
-| 10,000 | `KEYWORD MATCH` | 55.6 / 68.6 ms | 25.3 / 29.8 ms | 10.8 / 11.2 ms |
-| 10,000 | `HYBRID MATCH` | 57.9 / 62.6 ms | 28.5 / 30.9 ms | 12.8 / 13.9 ms |
-| 50,000 | `SIMILAR TO` | 32.7 / 33.3 ms | 93.2 / 100.1 ms | 14.3 / 14.5 ms |
-| 50,000 | `KEYWORD MATCH` | 292.5 / 305.4 ms | 135.5 / 148.7 ms | 59.4 / 69.6 ms |
-| 50,000 | `HYBRID MATCH` | 301.6 / 306.8 ms | 148.3 / 156.7 ms | 65.7 / 71.8 ms |
+| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.7 ms | 0.6 / 0.7 ms |
+| 1,000 | `KEYWORD MATCH` | 1.3 / 1.8 ms | 2.1 / 2.5 ms | 0.8 / 1.2 ms |
+| 1,000 | `HYBRID MATCH` | 1.9 / 2.5 ms | 2.8 / 3.1 ms | 1.2 / 1.5 ms |
+| 10,000 | `SIMILAR TO` | 8.3 / 8.5 ms | 19.0 / 21.5 ms | 3.1 / 3.1 ms |
+| 10,000 | `KEYWORD MATCH` | 7.1 / 11.3 ms | 16.9 / 19.0 ms | 3.1 / 5.2 ms |
+| 10,000 | `HYBRID MATCH` | 11.9 / 16.1 ms | 22.7 / 30.1 ms | 4.9 / 7.0 ms |
+| 50,000 | `SIMILAR TO` | 31.6 / 32.0 ms | 96.9 / 118.6 ms | 14.7 / 15.0 ms |
+| 50,000 | `KEYWORD MATCH` | 33.0 / 55.6 ms | 90.6 / 112.7 ms | 12.1 / 22.1 ms |
+| 50,000 | `HYBRID MATCH` | 47.3 / 69.4 ms | 103.4 / 116.0 ms | 20.7 / 31.2 ms |
+
+A query whose terms appear in every distractor (`정기 회의 일정 공유`) makes BM25 score almost the whole collection, so it is the worst case for the postings lookup:
+
+| Chunks | Search | No filter avg / p95 | Postfilter avg / p95 |
+| ---: | :--- | ---: | ---: |
+| 1,000 | `KEYWORD MATCH` | 2.7 / 2.8 ms | 4.0 / 4.7 ms |
+| 1,000 | `HYBRID MATCH` | 3.7 / 4.2 ms | 4.5 / 5.4 ms |
+| 10,000 | `KEYWORD MATCH` | 20.5 / 21.0 ms | 24.9 / 27.6 ms |
+| 10,000 | `HYBRID MATCH` | 25.4 / 25.8 ms | 29.3 / 32.0 ms |
+| 50,000 | `KEYWORD MATCH` | 105.2 / 106.7 ms | 133.2 / 139.4 ms |
+| 50,000 | `HYBRID MATCH` | 121.9 / 137.6 ms | 146.1 / 154.5 ms |
 
 Where the time goes at 50k (one `cProfile`d query per row, share of `Engine.execute`; the profiler inflates Python relative to C):
 
 | Search | Filter | DuckDB fetch | Result build (`_row_to_hit` + `replace`) | Postfilter | BM25 (Python) | Other |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `SIMILAR TO` | none | 72% | <1% | – | – | 28% |
-| `SIMILAR TO` | postfilter | 15% | 50% | 25% | – | 10% |
-| `KEYWORD MATCH` | none | 3% | <1% | – | 93% | 4% |
-| `KEYWORD MATCH` | postfilter | 7% | 36% | 17% | 35% | 5% |
-| `HYBRID MATCH` | none | 5% | <1% | – | 90% | 5% |
-| `HYBRID MATCH` | postfilter | 9% | 34% | 16% | 33% | 8% |
+| `SIMILAR TO` | none | 71% | <1% | – | – | 29% |
+| `SIMILAR TO` | postfilter | 14% | 51% | 25% | – | 10% |
+| `KEYWORD MATCH` | none | 67% | <1% | – | 6% | 27% |
+| `KEYWORD MATCH` | postfilter | 12% | 54% | 27% | <1% | 7% |
+| `HYBRID MATCH` | none | 59% | <1% | – | 4% | 37% |
+| `HYBRID MATCH` | postfilter | 14% | 52% | 24% | <1% | 10% |
 
-> **Result**: latency grows linearly with the collection. Since #26 a `SearchHit` is built only for the top-k candidates, which cut 50k `SIMILAR TO` without a filter from 118 ms to 33 ms and backend prefilter from 30 / 76 / 82 ms to 14 / 59 / 66 ms on this machine. What remains: the DuckDB scan with cosine scoring dominates `SIMILAR TO`; Python BM25, which re-tokenizes every candidate on every query, is about 90% of `KEYWORD MATCH` and `HYBRID MATCH`; and a postfilter (`optimize=False`) still builds a hit for every row, because the in-memory predicate needs one.
+> **Result**: latency grows linearly with the collection, but the per-query Python work has shrunk. #26 builds a `SearchHit` only for the top-k candidates, and #28 stores BM25 postings at upsert instead of re-tokenizing every candidate on every query (scores are bit-identical). At 50k without a filter, `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH` went from 118 / 383 / 395 ms (#24) to 32 / 33 / 47 ms, and the common-term query from 311 / 323 ms to 105 / 122 ms. Upsert is about 20% slower (7.6 s → 8.9 s at 50k) because it writes the postings. A `.duckdb` file created before #28 keeps working: BM25 falls back to re-tokenizing until the next upsert into that collection builds its postings. What remains: the DuckDB scan with cosine scoring dominates `SIMILAR TO`, and a postfilter (`optimize=False`) still builds a hit for every row because the in-memory predicate needs one.
 
 Ran it with Ollama or another real model? Please share your numbers in the [Community Benchmarks thread (#17)](https://github.com/jinwoo1125/ragsql/issues/17).
 
