@@ -243,10 +243,7 @@ def test_order_by_applies_after_limit_and_rerank(tmp_path: Path) -> None:
 
 def test_order_by_non_score_projection_alias(tmp_path: Path) -> None:
     engine = _yearly_docs(tmp_path)
-    query = (
-        "SELECT source AS s FROM d WHERE content SIMILAR TO '연차 이월 규정' "
-        "ORDER BY s DESC;"
-    )
+    query = "SELECT source AS s FROM d WHERE content SIMILAR TO '연차 이월 규정' ORDER BY s DESC;"
     result = engine.execute(query)
     assert isinstance(result, QueryResult)
     sources = [row["s"] for row in result.rows]

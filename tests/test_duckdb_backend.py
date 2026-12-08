@@ -335,7 +335,7 @@ def test_registry_backfills_embed_dim_and_rejects_inconsistent_batch(tmp_path: P
     conn.execute(
         'CREATE TABLE "_ragsql_collections" (name VARCHAR PRIMARY KEY, embed_model VARCHAR)'
     )
-    conn.execute('INSERT INTO "_ragsql_collections" VALUES (\'c\', \'small\')')
+    conn.execute("INSERT INTO \"_ragsql_collections\" VALUES ('c', 'small')")
     conn.close()
 
     backend = DuckDBBackend(db)
