@@ -22,11 +22,11 @@
   1. **메타데이터 Pre-Filter Pushdown**: 벡터/BM25 점수 계산 *전에* 메타데이터 필터를 DuckDB로 내려보냅니다(`prefilter` vs `postfilter`). 두 모드는 같은 행과 점수를 반환하며, 필터가 실행되는 위치만 다릅니다.
   2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`와 `HYBRID MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 임베딩이 거의 같아도 키워드는 다를 수 있기 때문입니다(예: `2025`와 `2026`). 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DROP` 시 자동으로 무효화됩니다.
   3. **적응형 리랭킹**: 1위 후보가 2위보다 상대 격차 15% 이상(`(s1 - s2) / s1 >= 0.15`) 앞서면 점수 스케일과 상관없이 리랭킹을 생략합니다.
-
-> **리랭커**: 기본 리랭커는 오프라인 어휘 기반 `MockRerankerProvider`이며 `RERANK BY '<model>'`의 모델 이름은 사용하지 않습니다. 실제 리랭킹에는 `--reranker cohere|jina`나 자체 호스팅 `/rerank` 서버를 쓰거나([실제 리랭커 연결](#실제-리랭커-연결-cohere-jina-자체-호스팅) 참고), 직접 만든 `RerankerProvider`를 연결하세요([직접 만든 리랭커 연결](#직접-만든-리랭커-연결) 참고).
   4. **후보군 가지치기**: `LIMIT`이 생략되면 1차 후보 추출 개수(`max(top_k * 4, 20)`)를 자동으로 정합니다.
 - **서버 설정 불필요**: **DuckDB**(`:memory:` 또는 로컬 `.duckdb` 파일 하나) 위에서 내장 실행되며, 즉시 테스트할 수 있는 결정적 오프라인 Mock 프로바이더와 실제 모델용 의존성 없는 OpenAI/Ollama 호환 HTTP 프로바이더를 제공합니다.
 - **다국어 토큰화**: Unicode + 한글 바이그램 BM25와 feature hashing이 영어와 한국어 코퍼스 모두에서 잘 동작합니다.
+
+> **리랭커**: 기본 리랭커는 오프라인 어휘 기반 `MockRerankerProvider`이며 `RERANK BY '<model>'`의 모델 이름은 사용하지 않습니다. 실제 리랭킹에는 `--reranker cohere|jina`나 자체 호스팅 `/rerank` 서버를 쓰거나([실제 리랭커 연결](#실제-리랭커-연결-cohere-jina-자체-호스팅) 참고), 직접 만든 `RerankerProvider`를 연결하세요([직접 만든 리랭커 연결](#직접-만든-리랭커-연결) 참고).
 
 ---
 
@@ -288,15 +288,17 @@ RERANK TOP 2;
 ```text
 === EXPLAIN ANALYZE (optimizer=ON) ===
 Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
+Backend SQL:   SELECT chunk_id, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score, bm25_len FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
 Steps:
   1. SemanticCacheLookup: MISS [0.001 ms]
-  2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.223 ms]
-  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 2.472 ms]
-  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.004 ms]
-  5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.008 ms]
-Total Time: 2.751 ms
+  2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.111 ms]
+  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 0.967 ms]
+  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.002 ms]
+  5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.006 ms]
+Total Time: 1.117 ms
 ```
+
+`Backend SQL`에는 첫 번째 문장만 표시됩니다. `KEYWORD MATCH` / `HYBRID MATCH`는 `chunk_id`, 코사인 점수, 토큰 수만 스캔해 Python에서 점수를 매긴 뒤, 상위 결과의 전체 행(본문, 메타데이터)만 따로 가져옵니다(지연 구체화, #44).
 
 `EXPLAIN`만 쓰면 실행하지 않고 계획만 보여 줍니다. 실행 순서는 `WHERE` → `LIMIT`(점수순 후보 추출) → `RERANK` → `ORDER BY` → `SELECT`입니다.
 
@@ -307,7 +309,7 @@ uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXP
 ```text
 === EXPLAIN (optimizer=ON) ===
 Applied Rules: semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata FROM "col_company_docs"
+Backend SQL:   SELECT chunk_id, bm25_len FROM "col_company_docs"
 Steps:
   1. SemanticCacheLookup: exact query match
   2. BackendRetrieval: collection=company_docs, search=keyword, filter_mode=none, limit=3
@@ -336,10 +338,10 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 
 | Strategy | Recall@3 | MRR | Avg Latency |
 | :--- | :---: | :---: | :---: |
-| Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 1.75 ms |
-| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 2.64 ms |
-| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.39 ms |
-| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 3.47 ms |
+| Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 0.92 ms |
+| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 0.87 ms |
+| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 1.20 ms |
+| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 1.31 ms |
 
 ### 2a. 콜드 질의: 옵티마이저 OFF vs ON (메타데이터 필터 + Hybrid + Rerank, 두 모드 모두 `LIMIT 20`)
 
@@ -347,17 +349,44 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 
 | Mode | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Optimizer OFF** | 1.00 | 1.00 | 2.12 ms | 2.29 ms | 0 | 0 |
-| **Optimizer ON** | 1.00 | 1.00 | **1.69 ms** | 1.77 ms | 0 | 10 |
+| **Optimizer OFF** | 1.00 | 1.00 | 1.21 ms | 1.29 ms | 0 | 0 |
+| **Optimizer ON** | 1.00 | 1.00 | **1.11 ms** | 1.21 ms | 0 | 10 |
 
 ### 2b. 반복 워크로드(웜): 옵티마이저 ON, 같은 질의 10개를 두 번
 
 | Pass | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pass 1 (cold) | 1.00 | 1.00 | 1.67 ms | 1.87 ms | 0 | 10 |
-| Pass 2 (warm) | 1.00 | 1.00 | **0.15 ms** | 0.19 ms | 10 | 0 |
+| Pass 1 (cold) | 1.00 | 1.00 | 1.11 ms | 1.16 ms | 0 | 10 |
+| Pass 2 (warm) | 1.00 | 1.00 | **0.09 ms** | 0.10 ms | 10 | 0 |
 
-> **결과**: 콜드 질의에서 옵티마이저는 **1.25배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **11.05배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
+> **결과**: 콜드 질의에서 옵티마이저는 **1.08배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **12.71배 빠릅니다**. 200청크에서는 콜드 차이가 작습니다. 행이 적어 prefilter pushdown으로 아끼는 양이 적고, 지연 구체화(#44, #45)는 postfilter의 SQL 1회 대신 2회를 실행하기 때문입니다. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
+
+### 2c. 하드 네거티브 평가 (`run_hard_eval.py`)
+
+`run_eval.py`는 모든 전략이 Recall@3 = 1.00으로 포화되어 전략 간 차이를 보여 주지 못합니다. `run_hard_eval.py`는 더 어려운 세트입니다. 227개 청크에 대한 질의 28개를 네 버킷으로 나눕니다(`code_year`: 연도·오류 코드만 다른 유사 문서, `paraphrase`: 키워드가 겹치지 않는 바꿔 말하기, `hard_negative`: 키워드를 잔뜩 넣은 미끼 문서, `multi_chunk`: 정답 청크 2~3개). Recall@1/3/5, MRR@5, NDCG@5로 평가하며, `run_eval.py`와 같은 `--provider` / `--reranker` 옵션에 `--json-out PATH`를 더 받습니다.
+
+```bash
+uv run python benchmarks/run_hard_eval.py
+uv run python benchmarks/run_hard_eval.py --json-out hard_eval.json
+```
+
+전략 비교(필터 없음, `optimizer=OFF`), **Overall excl. paraphrase**(질의 22개):
+
+| Strategy | R@1 | R@3 | R@5 | MRR@5 | NDCG@5 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vector (`SIMILAR TO`) | 0.57 | 0.86 | 0.88 | 0.79 | 0.78 |
+| BM25 (`KEYWORD MATCH`) | 0.67 | 0.86 | 0.86 | 0.86 | 0.82 |
+| Hybrid (0.6/0.4) | 0.63 | 0.89 | 0.89 | 0.83 | 0.81 |
+| Hybrid + Rerank (`TOP 5`) | **0.77** | 0.86 | 0.86 | **0.91** | **0.85** |
+
+콜드 질의, 옵티마이저 OFF vs ON(카테고리 필터 + Hybrid + `RERANK TOP 5`, 두 모드 모두 `LIMIT 20`, 질의 28개 전체). 두 모드는 같은 후보와 점수를 가져오므로, 품질 차이는 모두 적응형 리랭킹이 리랭커를 건너뛴 데서 나옵니다:
+
+| Mode | R@1 | R@3 | MRR@5 | NDCG@5 | Avg Latency | Rerank Skips |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Optimizer OFF** | 0.60 | 0.75 | 0.75 | 0.71 | 1.25 ms | 0 |
+| **Optimizer ON** | 0.57 | 0.75 | 0.73 | 0.70 | **1.17 ms** (1.07x) | 21 / 28 (75%) |
+
+> **결과**: 리랭커는 Recall@1을 0.57~0.67에서 0.77로 올리며, 대부분 `hard_negative` 버킷(0.50~0.75 → 1.00)에서 나옵니다. 옵티마이저의 적응형 리랭킹은 리랭커 호출의 75%를 건너뛰고, 그 대가는 **ΔRecall@1 −0.036**(질의 1개: 키워드를 넣은 미끼 문서가 15% 격차 이상으로 1위가 되어, 고쳐 줄 리랭커가 생략됨), ΔRecall@3 0입니다. mock 프로바이더(어휘 feature hashing·겹침) 기준입니다. `paraphrase` 버킷은 의미 기반 임베더나 리랭커가 있어야 풀 수 있어 위 Overall 행에서 뺐고, `code_year`는 정확한 토큰 해싱이 `2025년`/`2026년`을 구분하므로 1.00으로 포화됩니다. 두 버킷은 실제 임베더·리랭커(`--provider ollama|openai`, `--reranker cohere|jina`) 평가용입니다.
 
 ### 3. 규모별 벤치마크 (Scale Benchmark: 1k / 10k / 50k 청크)
 
@@ -370,45 +399,45 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 
 | Chunks | Mock embed | Upsert |
 | ---: | ---: | ---: |
-| 1,000 | 0.03 s | 0.18 s |
-| 10,000 | 0.27 s | 1.76 s |
-| 50,000 | 1.37 s | 8.88 s |
+| 1,000 | 0.03 s | 0.20 s |
+| 10,000 | 0.26 s | 1.72 s |
+| 50,000 | 1.34 s | 8.94 s |
 
 | Chunks | Search | 필터 없음 avg / p95 | Postfilter avg / p95 | 백엔드 prefilter avg / p95 |
 | ---: | :--- | ---: | ---: | ---: |
-| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.6 ms | 0.6 / 0.7 ms |
-| 1,000 | `KEYWORD MATCH` | 1.3 / 1.8 ms | 2.2 / 2.5 ms | 0.9 / 1.2 ms |
-| 1,000 | `HYBRID MATCH` | 2.5 / 3.5 ms | 3.4 / 4.5 ms | 1.3 / 1.6 ms |
-| 10,000 | `SIMILAR TO` | 8.3 / 8.4 ms | 18.8 / 21.4 ms | 3.1 / 3.2 ms |
-| 10,000 | `KEYWORD MATCH` | 7.1 / 11.3 ms | 16.8 / 19.0 ms | 3.2 / 4.5 ms |
-| 10,000 | `HYBRID MATCH` | 11.9 / 16.1 ms | 21.1 / 24.3 ms | 5.0 / 6.3 ms |
-| 50,000 | `SIMILAR TO` | 33.3 / 40.1 ms | 95.5 / 109.0 ms | 14.6 / 14.9 ms |
-| 50,000 | `KEYWORD MATCH` | 32.6 / 55.6 ms | 88.9 / 100.0 ms | 12.9 / 17.5 ms |
-| 50,000 | `HYBRID MATCH` | 47.8 / 71.0 ms | 103.3 / 119.5 ms | 22.6 / 28.1 ms |
+| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.6 ms | 0.9 / 1.0 ms |
+| 1,000 | `KEYWORD MATCH` | 1.1 / 1.7 ms | 2.2 / 2.5 ms | 1.1 / 1.4 ms |
+| 1,000 | `HYBRID MATCH` | 1.8 / 2.4 ms | 3.0 / 3.2 ms | 1.4 / 1.6 ms |
+| 10,000 | `SIMILAR TO` | 4.5 / 4.9 ms | 18.5 / 21.2 ms | 2.9 / 3.2 ms |
+| 10,000 | `KEYWORD MATCH` | 4.0 / 8.1 ms | 16.7 / 19.3 ms | 2.7 / 4.0 ms |
+| 10,000 | `HYBRID MATCH` | 8.7 / 12.8 ms | 21.1 / 23.7 ms | 4.5 / 5.8 ms |
+| 50,000 | `SIMILAR TO` | 17.6 / 17.9 ms | 93.9 / 105.2 ms | 10.4 / 10.7 ms |
+| 50,000 | `KEYWORD MATCH` | 15.6 / 37.2 ms | 89.1 / 94.7 ms | 9.3 / 13.7 ms |
+| 50,000 | `HYBRID MATCH` | 38.8 / 60.7 ms | 107.2 / 149.5 ms | 17.7 / 22.4 ms |
 
 모든 distractor에 들어 있는 단어로 질의하면(`정기 회의 일정 공유`) BM25가 컬렉션 거의 전체에 점수를 매겨야 하므로, postings 조회에는 가장 불리한 경우입니다:
 
 | Chunks | Search | 필터 없음 avg / p95 | Postfilter avg / p95 |
 | ---: | :--- | ---: | ---: |
-| 1,000 | `KEYWORD MATCH` | 2.7 / 2.8 ms | 2.7 / 2.8 ms |
-| 1,000 | `HYBRID MATCH` | 3.4 / 3.5 ms | 3.4 / 3.6 ms |
-| 10,000 | `KEYWORD MATCH` | 20.5 / 21.0 ms | 19.9 / 22.5 ms |
-| 10,000 | `HYBRID MATCH` | 25.2 / 25.6 ms | 24.2 / 26.8 ms |
-| 50,000 | `KEYWORD MATCH` | 104.8 / 107.0 ms | 104.1 / 110.9 ms |
-| 50,000 | `HYBRID MATCH` | 122.9 / 147.4 ms | 116.6 / 123.9 ms |
+| 1,000 | `KEYWORD MATCH` | 2.6 / 3.1 ms | 2.6 / 2.7 ms |
+| 1,000 | `HYBRID MATCH` | 3.3 / 3.4 ms | 3.4 / 3.5 ms |
+| 10,000 | `KEYWORD MATCH` | 16.8 / 17.2 ms | 19.7 / 22.1 ms |
+| 10,000 | `HYBRID MATCH` | 21.7 / 22.1 ms | 26.1 / 38.1 ms |
+| 50,000 | `KEYWORD MATCH` | 88.6 / 100.3 ms | 103.6 / 110.2 ms |
+| 50,000 | `HYBRID MATCH` | 112.1 / 124.4 ms | 118.4 / 127.6 ms |
 
 50k에서 시간이 쓰이는 곳(행마다 질의 1개를 `cProfile`로 측정, `Engine.execute` 대비 비율. 프로파일러는 C보다 Python 쪽을 부풀려 보이게 합니다):
 
 | Search | Filter | DuckDB fetch | 결과 생성 (`_row_to_hit` + `replace`) | Postfilter | BM25 (Python) | 기타 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `SIMILAR TO` | none | 71% | <1% | – | – | 29% |
+| `SIMILAR TO` | none | 97% | <1% | – | – | 3% |
 | `SIMILAR TO` | postfilter | 14% | 51% | 25% | – | 10% |
-| `KEYWORD MATCH` | none | 64% | <1% | – | 6% | 30% |
-| `KEYWORD MATCH` | postfilter | 12% | 53% | 26% | <1% | 9% |
-| `HYBRID MATCH` | none | 57% | <1% | – | 4% | 39% |
+| `KEYWORD MATCH` | none | 46% | <1% | – | 13% | 41% |
+| `KEYWORD MATCH` | postfilter | 13% | 53% | 26% | <1% | 8% |
+| `HYBRID MATCH` | none | 56% | <1% | – | 5% | 39% |
 | `HYBRID MATCH` | postfilter | 16% | 49% | 24% | <1% | 11% |
 
-> **결과**: 지연 시간은 여전히 컬렉션 크기에 비례하지만, 질의마다 Python에서 하는 일은 크게 줄었습니다. #26은 상위 k개 후보에 대해서만 `SearchHit`을 만들고, #28은 질의마다 모든 후보를 다시 토큰화하는 대신 upsert할 때 BM25 postings를 저장합니다(점수는 비트 단위로 동일). 50k 필터 없음 기준으로 `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH`가 118 / 383 / 395 ms(#24)에서 33 / 33 / 48 ms로, 흔한 단어 질의는 311 / 323 ms에서 105 / 123 ms로 줄었습니다. 대신 postings를 쓰느라 upsert는 약 20% 느려졌습니다(50k에서 7.6 s → 8.9 s). #28 이전에 만든 `.duckdb` 파일도 그대로 동작합니다. 그 컬렉션에 다음 upsert가 일어나 postings가 만들어질 때까지는 BM25를 예전처럼 다시 토큰화해서 계산합니다. 남은 병목은 두 가지입니다. `SIMILAR TO`는 DuckDB 스캔과 코사인 계산이 대부분이고, postfilter(`optimize=False`)는 메모리 내 조건 검사에 hit이 필요해서 여전히 모든 행의 hit을 만듭니다.
+> **결과**: 지연 시간은 여전히 컬렉션 크기에 비례하지만, 질의마다 하는 일은 계속 줄고 있습니다. #26은 상위 k개 후보에 대해서만 `SearchHit`을 만들고, #28은 질의마다 모든 후보를 다시 토큰화하는 대신 upsert할 때 BM25 postings를 저장합니다(점수는 비트 단위로 동일). #43은 `SIMILAR TO`의 정렬과 `LIMIT`을 DuckDB로 내려보내고, #44(지연 구체화)는 `KEYWORD MATCH` / `HYBRID MATCH`가 `chunk_id`, 코사인 점수, 토큰 수만 스캔한 뒤 상위 k개의 전체 행만 가져오게 합니다. 둘 다 전체 스캔과 정확히 같은 행을 반환합니다. 50k 필터 없음 기준으로 `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH`는 118 / 383 / 395 ms(#24)에서 33 / 33 / 48 ms(#28)를 거쳐 **18 / 16 / 39 ms**가 되었습니다(#43: `SIMILAR TO` 31 → 18 ms, #44: `KEYWORD MATCH` / `HYBRID MATCH` 32 / 47 → 16 / 39 ms). 백엔드 prefilter는 15 / 13 / 23 ms에서 10 / 9 / 18 ms로, 흔한 단어 질의는 311 / 323 ms(#24)에서 89 / 112 ms로 줄었습니다. 대신 postings를 쓰느라 upsert는 #28 이전보다 약 20% 느립니다(50k에서 7.6 s → 8.9 s). #28 이전에 만든 `.duckdb` 파일도 그대로 동작합니다. 그 컬렉션에 다음 upsert가 일어나 postings가 만들어질 때까지는 BM25를 예전처럼 다시 토큰화해서 계산합니다. 남은 병목은 세 가지입니다. `SIMILAR TO`는 이제 DuckDB 스캔과 코사인 계산이 거의 전부(50k에서 97%)이고, postfilter(`optimize=False`)는 메모리 내 조건 검사에 hit이 필요해서 여전히 모든 행의 hit을 만듭니다. 또 1k 백엔드 prefilter는 내려보낸 정렬과 추가 SQL 문장 때문에 작은 고정 비용을 냅니다(0.6 / 0.9 / 1.3 → 0.9 / 1.1 / 1.4 ms). 약 200행으로는 이 비용을 되찾지 못합니다. 규칙에는 크기 임계값을 두지 않았고, 크기에 따른 선택은 이후 통계 기반 옵티마이저에 맡깁니다.
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 
