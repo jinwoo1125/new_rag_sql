@@ -406,3 +406,67 @@ def test_late_scores_are_mapped_by_chunk_id_not_fetch_order(
     assert all(
         h.content == next(c.content for c in _docs() if c.chunk_id == h.chunk_id) for h in hits
     )
+
+
+def _late_statements(backend: DuckDBBackend, sql: str) -> tuple[list[SearchHit], list[str]]:
+    """Run one query and return its hits and the statements query() executed on the table."""
+    plan = _plan(sql)
+    emb = EMB.embed([plan.search.query])[0] if plan.search is not None else None
+    log = _SqlLog(backend)
+    try:
+        hits = backend.query(plan, query_embedding=emb)
+    finally:
+        backend._conn = log._conn  # type: ignore[assignment]
+    reads = [
+        s for s in log.statements if s.startswith("SELECT") and ('"col_c"' in s or '"bm25_c"' in s)
+    ]
+    return hits, reads
+
+
+@pytest.mark.parametrize("sql", LATE_QUERIES)
+def test_late_fallback_runs_two_statements(monkeypatch: pytest.MonkeyPatch, sql: str) -> None:
+    monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", 200)  # the default
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    hits, reads = _late_statements(backend, sql)
+    assert len(reads) == 2, reads  # stage 1 + one full-row fetch (no separate stage 2)
+    assert "bm25_len" in reads[0] and "content" not in reads[0].split(" FROM ")[0]
+    assert reads[1].startswith("SELECT chunk_id, doc_id, source, content, metadata")
+    assert hits == _python_path(backend, sql)
+
+
+@pytest.mark.parametrize("sql", LATE_QUERIES)
+def test_late_fallback_with_older_rows_runs_two_statements(sql: str) -> None:
+    backend = DuckDBBackend()  # postings path forced (min 0), but a NULL bm25_len row exists
+    backend.upsert_chunks("c", _docs())
+    for cat in ("hr", "eng"):  # one per filtered category, so every query has one
+        old = _chunk(f"o_{cat}", f"o_{cat}", "연차 이월 재택 예전 행", cat)
+        backend._conn.execute(
+            'INSERT INTO "col_c" (chunk_id, doc_id, source, content, embedding, metadata) '
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                old.chunk_id,
+                old.doc_id,
+                old.source,
+                old.content,
+                list(old.embedding),
+                f'{{"category": "{cat}"}}',
+            ],
+        )
+    hits, reads = _late_statements(backend, sql)
+    assert len(reads) == 2, reads
+    assert not any('"bm25_c"' in s for s in reads)  # no postings lookup on the fallback
+    assert hits == _python_path(backend, sql)
+
+
+@pytest.mark.parametrize("sql", LATE_QUERIES)
+def test_late_postings_path_runs_three_statements(sql: str) -> None:
+    backend = DuckDBBackend()  # min 0: the postings path
+    backend.upsert_chunks("c", _docs())
+    hits, reads = _late_statements(backend, sql)
+    # stage 1, the postings lookup (skipped when no candidate has a query term), stage 2
+    assert reads[0].startswith("SELECT chunk_id") and "bm25_len" in reads[0]
+    assert reads[-1].startswith("SELECT chunk_id, doc_id, source, content, metadata")
+    assert len(reads) in (2, 3)
+    assert sum('"bm25_c"' in s for s in reads) == len(reads) - 2
+    assert hits == _python_path(backend, sql)
