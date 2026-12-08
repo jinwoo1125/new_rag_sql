@@ -370,34 +370,34 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 
 | Chunks | Mock embed | Upsert |
 | ---: | ---: | ---: |
-| 1,000 | 0.03 s | 0.14 s |
-| 10,000 | 0.27 s | 1.41 s |
-| 50,000 | 1.41 s | 7.30 s |
+| 1,000 | 0.03 s | 0.15 s |
+| 10,000 | 0.27 s | 1.43 s |
+| 50,000 | 1.33 s | 7.58 s |
 
 | Chunks | Search | 필터 없음 avg / p95 | Postfilter avg / p95 | 백엔드 prefilter avg / p95 |
 | ---: | :--- | ---: | ---: | ---: |
-| 1,000 | `SIMILAR TO` | 2.8 / 3.7 ms | 2.3 / 2.3 ms | 0.8 / 0.9 ms |
-| 1,000 | `KEYWORD MATCH` | 6.6 / 8.4 ms | 2.5 / 2.6 ms | 1.4 / 1.5 ms |
-| 1,000 | `HYBRID MATCH` | 7.3 / 9.2 ms | 3.2 / 3.3 ms | 1.7 / 1.8 ms |
-| 10,000 | `SIMILAR TO` | 22.7 / 25.0 ms | 23.2 / 31.9 ms | 5.9 / 8.2 ms |
-| 10,000 | `KEYWORD MATCH` | 69.1 / 78.8 ms | 25.1 / 27.5 ms | 13.7 / 16.2 ms |
-| 10,000 | `HYBRID MATCH` | 72.9 / 76.5 ms | 29.4 / 31.8 ms | 15.4 / 17.7 ms |
-| 50,000 | `SIMILAR TO` | 118.1 / 124.0 ms | 103.3 / 130.0 ms | 30.2 / 34.7 ms |
-| 50,000 | `KEYWORD MATCH` | 383.0 / 393.7 ms | 141.2 / 146.4 ms | 76.4 / 104.8 ms |
-| 50,000 | `HYBRID MATCH` | 395.0 / 408.0 ms | 151.4 / 156.4 ms | 82.0 / 87.3 ms |
+| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.5 ms | 0.6 / 0.7 ms |
+| 1,000 | `KEYWORD MATCH` | 5.1 / 5.3 ms | 2.5 / 2.6 ms | 1.2 / 1.4 ms |
+| 1,000 | `HYBRID MATCH` | 6.0 / 6.6 ms | 3.1 / 3.2 ms | 1.5 / 1.5 ms |
+| 10,000 | `SIMILAR TO` | 8.2 / 8.7 ms | 18.9 / 22.8 ms | 3.0 / 3.2 ms |
+| 10,000 | `KEYWORD MATCH` | 55.6 / 68.6 ms | 25.3 / 29.8 ms | 10.8 / 11.2 ms |
+| 10,000 | `HYBRID MATCH` | 57.9 / 62.6 ms | 28.5 / 30.9 ms | 12.8 / 13.9 ms |
+| 50,000 | `SIMILAR TO` | 32.7 / 33.3 ms | 93.2 / 100.1 ms | 14.3 / 14.5 ms |
+| 50,000 | `KEYWORD MATCH` | 292.5 / 305.4 ms | 135.5 / 148.7 ms | 59.4 / 69.6 ms |
+| 50,000 | `HYBRID MATCH` | 301.6 / 306.8 ms | 148.3 / 156.7 ms | 65.7 / 71.8 ms |
 
 50k에서 시간이 쓰이는 곳(행마다 질의 1개를 `cProfile`로 측정, `Engine.execute` 대비 비율. 프로파일러는 C보다 Python 쪽을 부풀려 보이게 합니다):
 
 | Search | Filter | DuckDB fetch | 결과 생성 (`_row_to_hit` + `replace`) | Postfilter | BM25 (Python) | 기타 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `SIMILAR TO` | none | 13% | 77% | – | – | 10% |
-| `SIMILAR TO` | postfilter | 13% | 54% | 23% | – | 10% |
-| `KEYWORD MATCH` | none | 2% | 25% | – | 68% | 5% |
-| `KEYWORD MATCH` | postfilter | 7% | 47% | 14% | 27% | 5% |
-| `HYBRID MATCH` | none | 4% | 23% | – | 68% | 5% |
-| `HYBRID MATCH` | postfilter | 9% | 36% | 16% | 32% | 7% |
+| `SIMILAR TO` | none | 72% | <1% | – | – | 28% |
+| `SIMILAR TO` | postfilter | 15% | 50% | 25% | – | 10% |
+| `KEYWORD MATCH` | none | 3% | <1% | – | 93% | 4% |
+| `KEYWORD MATCH` | postfilter | 7% | 36% | 17% | 35% | 5% |
+| `HYBRID MATCH` | none | 5% | <1% | – | 90% | 5% |
+| `HYBRID MATCH` | postfilter | 9% | 34% | 16% | 33% | 8% |
 
-> **결과**: 지연 시간은 컬렉션 크기에 비례해 늘어납니다. DuckDB 자체의 스캔과 코사인 계산은 적은 쪽이고, 대부분은 가져온 **모든** 행에 대해 Python에서 하는 일입니다. `LIMIT` 적용 전에 행마다 `SearchHit`을 만들고(메타데이터 `json.loads` 포함), BM25를 위해 모든 문서를 토큰화합니다. 점수 정규화와 합치기는 무시할 만한 수준입니다.
+> **결과**: 지연 시간은 컬렉션 크기에 비례해 늘어납니다. #26부터는 상위 k개 후보에 대해서만 `SearchHit`을 만들기 때문에, 이 기기에서 50k 필터 없는 `SIMILAR TO`가 118 ms에서 33 ms로, 백엔드 prefilter가 30 / 76 / 82 ms에서 14 / 59 / 66 ms로 줄었습니다. 남은 병목은 다음과 같습니다. `SIMILAR TO`는 DuckDB 스캔과 코사인 계산이 대부분이고, `KEYWORD MATCH`와 `HYBRID MATCH`는 질의마다 모든 후보를 다시 토큰화하는 Python BM25가 약 90%입니다. postfilter(`optimize=False`)는 메모리 내 조건 검사에 hit이 필요해서 여전히 모든 행의 hit을 만듭니다.
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 
