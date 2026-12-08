@@ -371,31 +371,31 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 | Chunks | Mock embed | Upsert |
 | ---: | ---: | ---: |
 | 1,000 | 0.03 s | 0.18 s |
-| 10,000 | 0.27 s | 1.75 s |
-| 50,000 | 1.34 s | 8.94 s |
+| 10,000 | 0.27 s | 1.76 s |
+| 50,000 | 1.37 s | 8.88 s |
 
 | Chunks | Search | 필터 없음 avg / p95 | Postfilter avg / p95 | 백엔드 prefilter avg / p95 |
 | ---: | :--- | ---: | ---: | ---: |
-| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.7 ms | 0.6 / 0.7 ms |
-| 1,000 | `KEYWORD MATCH` | 1.3 / 1.8 ms | 2.1 / 2.5 ms | 0.8 / 1.2 ms |
-| 1,000 | `HYBRID MATCH` | 1.9 / 2.5 ms | 2.8 / 3.1 ms | 1.2 / 1.5 ms |
-| 10,000 | `SIMILAR TO` | 8.3 / 8.5 ms | 19.0 / 21.5 ms | 3.1 / 3.1 ms |
-| 10,000 | `KEYWORD MATCH` | 7.1 / 11.3 ms | 16.9 / 19.0 ms | 3.1 / 5.2 ms |
-| 10,000 | `HYBRID MATCH` | 11.9 / 16.1 ms | 22.7 / 30.1 ms | 4.9 / 7.0 ms |
-| 50,000 | `SIMILAR TO` | 31.6 / 32.0 ms | 96.9 / 118.6 ms | 14.7 / 15.0 ms |
-| 50,000 | `KEYWORD MATCH` | 33.0 / 55.6 ms | 90.6 / 112.7 ms | 12.1 / 22.1 ms |
-| 50,000 | `HYBRID MATCH` | 47.3 / 69.4 ms | 103.4 / 116.0 ms | 20.7 / 31.2 ms |
+| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.6 ms | 0.6 / 0.7 ms |
+| 1,000 | `KEYWORD MATCH` | 1.3 / 1.8 ms | 2.2 / 2.5 ms | 0.9 / 1.2 ms |
+| 1,000 | `HYBRID MATCH` | 2.5 / 3.5 ms | 3.4 / 4.5 ms | 1.3 / 1.6 ms |
+| 10,000 | `SIMILAR TO` | 8.3 / 8.4 ms | 18.8 / 21.4 ms | 3.1 / 3.2 ms |
+| 10,000 | `KEYWORD MATCH` | 7.1 / 11.3 ms | 16.8 / 19.0 ms | 3.2 / 4.5 ms |
+| 10,000 | `HYBRID MATCH` | 11.9 / 16.1 ms | 21.1 / 24.3 ms | 5.0 / 6.3 ms |
+| 50,000 | `SIMILAR TO` | 33.3 / 40.1 ms | 95.5 / 109.0 ms | 14.6 / 14.9 ms |
+| 50,000 | `KEYWORD MATCH` | 32.6 / 55.6 ms | 88.9 / 100.0 ms | 12.9 / 17.5 ms |
+| 50,000 | `HYBRID MATCH` | 47.8 / 71.0 ms | 103.3 / 119.5 ms | 22.6 / 28.1 ms |
 
 모든 distractor에 들어 있는 단어로 질의하면(`정기 회의 일정 공유`) BM25가 컬렉션 거의 전체에 점수를 매겨야 하므로, postings 조회에는 가장 불리한 경우입니다:
 
 | Chunks | Search | 필터 없음 avg / p95 | Postfilter avg / p95 |
 | ---: | :--- | ---: | ---: |
-| 1,000 | `KEYWORD MATCH` | 2.7 / 2.8 ms | 4.0 / 4.7 ms |
-| 1,000 | `HYBRID MATCH` | 3.7 / 4.2 ms | 4.5 / 5.4 ms |
-| 10,000 | `KEYWORD MATCH` | 20.5 / 21.0 ms | 24.9 / 27.6 ms |
-| 10,000 | `HYBRID MATCH` | 25.4 / 25.8 ms | 29.3 / 32.0 ms |
-| 50,000 | `KEYWORD MATCH` | 105.2 / 106.7 ms | 133.2 / 139.4 ms |
-| 50,000 | `HYBRID MATCH` | 121.9 / 137.6 ms | 146.1 / 154.5 ms |
+| 1,000 | `KEYWORD MATCH` | 2.7 / 2.8 ms | 2.7 / 2.8 ms |
+| 1,000 | `HYBRID MATCH` | 3.4 / 3.5 ms | 3.4 / 3.6 ms |
+| 10,000 | `KEYWORD MATCH` | 20.5 / 21.0 ms | 19.9 / 22.5 ms |
+| 10,000 | `HYBRID MATCH` | 25.2 / 25.6 ms | 24.2 / 26.8 ms |
+| 50,000 | `KEYWORD MATCH` | 104.8 / 107.0 ms | 104.1 / 110.9 ms |
+| 50,000 | `HYBRID MATCH` | 122.9 / 147.4 ms | 116.6 / 123.9 ms |
 
 50k에서 시간이 쓰이는 곳(행마다 질의 1개를 `cProfile`로 측정, `Engine.execute` 대비 비율. 프로파일러는 C보다 Python 쪽을 부풀려 보이게 합니다):
 
@@ -403,12 +403,12 @@ uv run python benchmarks/run_scale.py --sizes 1000,5000 --repeats 5 --no-profile
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | `SIMILAR TO` | none | 71% | <1% | – | – | 29% |
 | `SIMILAR TO` | postfilter | 14% | 51% | 25% | – | 10% |
-| `KEYWORD MATCH` | none | 67% | <1% | – | 6% | 27% |
-| `KEYWORD MATCH` | postfilter | 12% | 54% | 27% | <1% | 7% |
-| `HYBRID MATCH` | none | 59% | <1% | – | 4% | 37% |
-| `HYBRID MATCH` | postfilter | 14% | 52% | 24% | <1% | 10% |
+| `KEYWORD MATCH` | none | 64% | <1% | – | 6% | 30% |
+| `KEYWORD MATCH` | postfilter | 12% | 53% | 26% | <1% | 9% |
+| `HYBRID MATCH` | none | 57% | <1% | – | 4% | 39% |
+| `HYBRID MATCH` | postfilter | 16% | 49% | 24% | <1% | 11% |
 
-> **결과**: 지연 시간은 여전히 컬렉션 크기에 비례하지만, 질의마다 Python에서 하는 일은 크게 줄었습니다. #26은 상위 k개 후보에 대해서만 `SearchHit`을 만들고, #28은 질의마다 모든 후보를 다시 토큰화하는 대신 upsert할 때 BM25 postings를 저장합니다(점수는 비트 단위로 동일). 50k 필터 없음 기준으로 `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH`가 118 / 383 / 395 ms(#24)에서 32 / 33 / 47 ms로, 흔한 단어 질의는 311 / 323 ms에서 105 / 122 ms로 줄었습니다. 대신 postings를 쓰느라 upsert는 약 20% 느려졌습니다(50k에서 7.6 s → 8.9 s). #28 이전에 만든 `.duckdb` 파일도 그대로 동작합니다. 그 컬렉션에 다음 upsert가 일어나 postings가 만들어질 때까지는 BM25를 예전처럼 다시 토큰화해서 계산합니다. 남은 병목은 두 가지입니다. `SIMILAR TO`는 DuckDB 스캔과 코사인 계산이 대부분이고, postfilter(`optimize=False`)는 메모리 내 조건 검사에 hit이 필요해서 여전히 모든 행의 hit을 만듭니다.
+> **결과**: 지연 시간은 여전히 컬렉션 크기에 비례하지만, 질의마다 Python에서 하는 일은 크게 줄었습니다. #26은 상위 k개 후보에 대해서만 `SearchHit`을 만들고, #28은 질의마다 모든 후보를 다시 토큰화하는 대신 upsert할 때 BM25 postings를 저장합니다(점수는 비트 단위로 동일). 50k 필터 없음 기준으로 `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH`가 118 / 383 / 395 ms(#24)에서 33 / 33 / 48 ms로, 흔한 단어 질의는 311 / 323 ms에서 105 / 123 ms로 줄었습니다. 대신 postings를 쓰느라 upsert는 약 20% 느려졌습니다(50k에서 7.6 s → 8.9 s). #28 이전에 만든 `.duckdb` 파일도 그대로 동작합니다. 그 컬렉션에 다음 upsert가 일어나 postings가 만들어질 때까지는 BM25를 예전처럼 다시 토큰화해서 계산합니다. 남은 병목은 두 가지입니다. `SIMILAR TO`는 DuckDB 스캔과 코사인 계산이 대부분이고, postfilter(`optimize=False`)는 메모리 내 조건 검사에 hit이 필요해서 여전히 모든 행의 hit을 만듭니다.
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/ragsql/issues/17)에 댓글로 결과를 공유해 주세요.
 
