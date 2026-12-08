@@ -22,11 +22,11 @@ Relational databases are fast and easy to reason about because developers declar
   1. **Metadata Pre-Filter Pushdown**: pushes metadata filters into DuckDB *before* vector/BM25 scoring (`prefilter` vs `postfilter`). Both modes return identical rows and scores; only where the filter runs differs.
   2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` and `HYBRID MATCH` hit only on the exact query (case- and whitespace-normalized), because near-identical embeddings can still differ in keywords (e.g. `2025` vs `2026`). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DROP`.
   3. **Adaptive Reranking**: skips reranking when the top-1 candidate already leads the runner-up by a relative gap of at least 15% (`(s1 - s2) / s1 >= 0.15`), independent of the score scale.
-
-> **Reranker**: the default reranker is the offline, lexical-overlap `MockRerankerProvider` (it ignores the `RERANK BY '<model>'` name). For real reranking use `--reranker cohere|jina` or a self-hosted `/rerank` server (see [Real Rerankers](#real-rerankers-cohere-jina-self-hosted)), or plug in your own `RerankerProvider` (see [Using Your Own Reranker](#using-your-own-reranker)).
   4. **Candidate Pruning**: automatically selects a first-stage candidate fetch limit (`max(top_k * 4, 20)`) when `LIMIT` is omitted.
 - **Zero Server Setup**: Runs embedded on **DuckDB** (`:memory:` or a single local `.duckdb` file), with deterministic offline Mock providers for instant testing and zero-dependency OpenAI/Ollama-compatible HTTP providers for real models.
 - **Multilingual Tokenization**: Built-in Unicode + Hangul bigram BM25 and feature hashing work cleanly across both English and Korean corpora.
+
+> **Reranker**: the default reranker is the offline, lexical-overlap `MockRerankerProvider` (it ignores the `RERANK BY '<model>'` name). For real reranking use `--reranker cohere|jina` or a self-hosted `/rerank` server (see [Real Rerankers](#real-rerankers-cohere-jina-self-hosted)), or plug in your own `RerankerProvider` (see [Using Your Own Reranker](#using-your-own-reranker)).
 
 ---
 
@@ -288,15 +288,17 @@ RERANK TOP 2;
 ```text
 === EXPLAIN ANALYZE (optimizer=ON) ===
 Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
+Backend SQL:   SELECT chunk_id, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score, bm25_len FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
 Steps:
   1. SemanticCacheLookup: MISS [0.001 ms]
-  2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.223 ms]
-  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 2.472 ms]
-  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.004 ms]
-  5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.008 ms]
-Total Time: 2.751 ms
+  2. EmbedQuery: kind=hybrid [rows: 1->1 | 0.111 ms]
+  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 0.967 ms]
+  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.002 ms]
+  5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.006 ms]
+Total Time: 1.117 ms
 ```
+
+`Backend SQL` shows the first statement only. `KEYWORD MATCH` / `HYBRID MATCH` scan just `chunk_id`, the cosine score and the token count, score in Python, and then fetch the full rows (content, metadata) of the winners alone (late materialization, #44).
 
 Plain `EXPLAIN` shows the plan without running it. Execution order is `WHERE` → `LIMIT` (candidates by score) → `RERANK` → `ORDER BY` → `SELECT`:
 
@@ -307,7 +309,7 @@ uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXP
 ```text
 === EXPLAIN (optimizer=ON) ===
 Applied Rules: semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata FROM "col_company_docs"
+Backend SQL:   SELECT chunk_id, bm25_len FROM "col_company_docs"
 Steps:
   1. SemanticCacheLookup: exact query match
   2. BackendRetrieval: collection=company_docs, search=keyword, filter_mode=none, limit=3
@@ -336,10 +338,10 @@ Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation quer
 
 | Strategy | Recall@3 | MRR | Avg Latency |
 | :--- | :---: | :---: | :---: |
-| Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 1.75 ms |
-| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 2.64 ms |
-| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.39 ms |
-| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 3.47 ms |
+| Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 0.92 ms |
+| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 0.87 ms |
+| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 1.20 ms |
+| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 1.31 ms |
 
 ### 2a. Cold Queries: Optimizer OFF vs ON (Metadata Filter + Hybrid + Rerank, `LIMIT 20` in both modes)
 
@@ -347,17 +349,44 @@ Each mode runs the 10 distinct queries once on its own fresh engine, so the sema
 
 | Mode | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Optimizer OFF** | 1.00 | 1.00 | 2.12 ms | 2.29 ms | 0 | 0 |
-| **Optimizer ON** | 1.00 | 1.00 | **1.69 ms** | 1.77 ms | 0 | 10 |
+| **Optimizer OFF** | 1.00 | 1.00 | 1.21 ms | 1.29 ms | 0 | 0 |
+| **Optimizer ON** | 1.00 | 1.00 | **1.11 ms** | 1.21 ms | 0 | 10 |
 
 ### 2b. Warm Repeated Workload: Optimizer ON, same 10 queries twice
 
 | Pass | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pass 1 (cold) | 1.00 | 1.00 | 1.67 ms | 1.87 ms | 0 | 10 |
-| Pass 2 (warm) | 1.00 | 1.00 | **0.15 ms** | 0.19 ms | 10 | 0 |
+| Pass 1 (cold) | 1.00 | 1.00 | 1.11 ms | 1.16 ms | 0 | 10 |
+| Pass 2 (warm) | 1.00 | 1.00 | **0.09 ms** | 0.10 ms | 10 | 0 |
 
-> **Result**: on cold queries the optimizer is **1.25x faster**; repeated queries are served from the semantic cache **11.05x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
+> **Result**: on cold queries the optimizer is **1.08x faster**; repeated queries are served from the semantic cache **12.71x faster**. The cold gap is small on 200 chunks: prefilter pushdown saves little on so few rows, and late materialization (#44, #45) runs two SQL statements where the postfilter runs one. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
+
+### 2c. Hard-Negative Evaluation (`run_hard_eval.py`)
+
+`run_eval.py` saturates (Recall@3 = 1.00 for every strategy), so it cannot tell strategies apart. `run_hard_eval.py` is a harder set: 28 queries over 227 chunks in four buckets (`code_year`: near-duplicate years and error codes, `paraphrase`: no shared keywords, `hard_negative`: keyword-stuffed decoys, `multi_chunk`: 2–3 relevant chunks), scored with Recall@1/3/5, MRR@5 and NDCG@5. It takes the same `--provider` / `--reranker` options as `run_eval.py`, plus `--json-out PATH`.
+
+```bash
+uv run python benchmarks/run_hard_eval.py
+uv run python benchmarks/run_hard_eval.py --json-out hard_eval.json
+```
+
+Strategy comparison (no filter, `optimizer=OFF`), **Overall excl. paraphrase** (22 queries):
+
+| Strategy | R@1 | R@3 | R@5 | MRR@5 | NDCG@5 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vector (`SIMILAR TO`) | 0.57 | 0.86 | 0.88 | 0.79 | 0.78 |
+| BM25 (`KEYWORD MATCH`) | 0.67 | 0.86 | 0.86 | 0.86 | 0.82 |
+| Hybrid (0.6/0.4) | 0.63 | 0.89 | 0.89 | 0.83 | 0.81 |
+| Hybrid + Rerank (`TOP 5`) | **0.77** | 0.86 | 0.86 | **0.91** | **0.85** |
+
+Cold queries, Optimizer OFF vs ON (category filter + Hybrid + `RERANK TOP 5`, `LIMIT 20` in both, all 28 queries). Both modes retrieve the same candidates and scores, so every quality delta comes from adaptive rerank skipping the reranker:
+
+| Mode | R@1 | R@3 | MRR@5 | NDCG@5 | Avg Latency | Rerank Skips |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Optimizer OFF** | 0.60 | 0.75 | 0.75 | 0.71 | 1.25 ms | 0 |
+| **Optimizer ON** | 0.57 | 0.75 | 0.73 | 0.70 | **1.17 ms** (1.07x) | 21 / 28 (75%) |
+
+> **Result**: the reranker lifts Recall@1 from 0.57–0.67 to 0.77, mostly in the `hard_negative` bucket (0.50–0.75 → 1.00). The optimizer's adaptive rerank skips 75% of reranker calls for **ΔRecall@1 −0.036** (one query: a keyword-stuffed decoy leads by more than the 15% gap, so the reranker that would have fixed it is skipped) and ΔRecall@3 0. These are mock providers (lexical feature hashing and overlap). The `paraphrase` bucket needs a semantic embedder or reranker, so it is excluded from the overall row above; `code_year` saturates at 1.00 because exact-token hashing tells `2025년`/`2026년` apart. Both buckets are meant for real embedders and rerankers (`--provider ollama|openai`, `--reranker cohere|jina`).
 
 ### 3. Scale Benchmark (1k / 10k / 50k chunks)
 
@@ -370,45 +399,45 @@ Measured on **Apple M6 (12 cores), 24 GB RAM, macOS (Darwin 27.2), Python 3.12.1
 
 | Chunks | Mock embed | Upsert |
 | ---: | ---: | ---: |
-| 1,000 | 0.03 s | 0.18 s |
-| 10,000 | 0.27 s | 1.76 s |
-| 50,000 | 1.37 s | 8.88 s |
+| 1,000 | 0.03 s | 0.20 s |
+| 10,000 | 0.26 s | 1.72 s |
+| 50,000 | 1.34 s | 8.94 s |
 
 | Chunks | Search | No filter avg / p95 | Postfilter avg / p95 | Backend prefilter avg / p95 |
 | ---: | :--- | ---: | ---: | ---: |
-| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.6 ms | 0.6 / 0.7 ms |
-| 1,000 | `KEYWORD MATCH` | 1.3 / 1.8 ms | 2.2 / 2.5 ms | 0.9 / 1.2 ms |
-| 1,000 | `HYBRID MATCH` | 2.5 / 3.5 ms | 3.4 / 4.5 ms | 1.3 / 1.6 ms |
-| 10,000 | `SIMILAR TO` | 8.3 / 8.4 ms | 18.8 / 21.4 ms | 3.1 / 3.2 ms |
-| 10,000 | `KEYWORD MATCH` | 7.1 / 11.3 ms | 16.8 / 19.0 ms | 3.2 / 4.5 ms |
-| 10,000 | `HYBRID MATCH` | 11.9 / 16.1 ms | 21.1 / 24.3 ms | 5.0 / 6.3 ms |
-| 50,000 | `SIMILAR TO` | 33.3 / 40.1 ms | 95.5 / 109.0 ms | 14.6 / 14.9 ms |
-| 50,000 | `KEYWORD MATCH` | 32.6 / 55.6 ms | 88.9 / 100.0 ms | 12.9 / 17.5 ms |
-| 50,000 | `HYBRID MATCH` | 47.8 / 71.0 ms | 103.3 / 119.5 ms | 22.6 / 28.1 ms |
+| 1,000 | `SIMILAR TO` | 1.2 / 1.3 ms | 2.3 / 2.6 ms | 0.9 / 1.0 ms |
+| 1,000 | `KEYWORD MATCH` | 1.1 / 1.7 ms | 2.2 / 2.5 ms | 1.1 / 1.4 ms |
+| 1,000 | `HYBRID MATCH` | 1.8 / 2.4 ms | 3.0 / 3.2 ms | 1.4 / 1.6 ms |
+| 10,000 | `SIMILAR TO` | 4.5 / 4.9 ms | 18.5 / 21.2 ms | 2.9 / 3.2 ms |
+| 10,000 | `KEYWORD MATCH` | 4.0 / 8.1 ms | 16.7 / 19.3 ms | 2.7 / 4.0 ms |
+| 10,000 | `HYBRID MATCH` | 8.7 / 12.8 ms | 21.1 / 23.7 ms | 4.5 / 5.8 ms |
+| 50,000 | `SIMILAR TO` | 17.6 / 17.9 ms | 93.9 / 105.2 ms | 10.4 / 10.7 ms |
+| 50,000 | `KEYWORD MATCH` | 15.6 / 37.2 ms | 89.1 / 94.7 ms | 9.3 / 13.7 ms |
+| 50,000 | `HYBRID MATCH` | 38.8 / 60.7 ms | 107.2 / 149.5 ms | 17.7 / 22.4 ms |
 
 A query whose terms appear in every distractor (`정기 회의 일정 공유`) makes BM25 score almost the whole collection, so it is the worst case for the postings lookup:
 
 | Chunks | Search | No filter avg / p95 | Postfilter avg / p95 |
 | ---: | :--- | ---: | ---: |
-| 1,000 | `KEYWORD MATCH` | 2.7 / 2.8 ms | 2.7 / 2.8 ms |
-| 1,000 | `HYBRID MATCH` | 3.4 / 3.5 ms | 3.4 / 3.6 ms |
-| 10,000 | `KEYWORD MATCH` | 20.5 / 21.0 ms | 19.9 / 22.5 ms |
-| 10,000 | `HYBRID MATCH` | 25.2 / 25.6 ms | 24.2 / 26.8 ms |
-| 50,000 | `KEYWORD MATCH` | 104.8 / 107.0 ms | 104.1 / 110.9 ms |
-| 50,000 | `HYBRID MATCH` | 122.9 / 147.4 ms | 116.6 / 123.9 ms |
+| 1,000 | `KEYWORD MATCH` | 2.6 / 3.1 ms | 2.6 / 2.7 ms |
+| 1,000 | `HYBRID MATCH` | 3.3 / 3.4 ms | 3.4 / 3.5 ms |
+| 10,000 | `KEYWORD MATCH` | 16.8 / 17.2 ms | 19.7 / 22.1 ms |
+| 10,000 | `HYBRID MATCH` | 21.7 / 22.1 ms | 26.1 / 38.1 ms |
+| 50,000 | `KEYWORD MATCH` | 88.6 / 100.3 ms | 103.6 / 110.2 ms |
+| 50,000 | `HYBRID MATCH` | 112.1 / 124.4 ms | 118.4 / 127.6 ms |
 
 Where the time goes at 50k (one `cProfile`d query per row, share of `Engine.execute`; the profiler inflates Python relative to C):
 
 | Search | Filter | DuckDB fetch | Result build (`_row_to_hit` + `replace`) | Postfilter | BM25 (Python) | Other |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `SIMILAR TO` | none | 71% | <1% | – | – | 29% |
+| `SIMILAR TO` | none | 97% | <1% | – | – | 3% |
 | `SIMILAR TO` | postfilter | 14% | 51% | 25% | – | 10% |
-| `KEYWORD MATCH` | none | 64% | <1% | – | 6% | 30% |
-| `KEYWORD MATCH` | postfilter | 12% | 53% | 26% | <1% | 9% |
-| `HYBRID MATCH` | none | 57% | <1% | – | 4% | 39% |
+| `KEYWORD MATCH` | none | 46% | <1% | – | 13% | 41% |
+| `KEYWORD MATCH` | postfilter | 13% | 53% | 26% | <1% | 8% |
+| `HYBRID MATCH` | none | 56% | <1% | – | 5% | 39% |
 | `HYBRID MATCH` | postfilter | 16% | 49% | 24% | <1% | 11% |
 
-> **Result**: latency grows linearly with the collection, but the per-query Python work has shrunk. #26 builds a `SearchHit` only for the top-k candidates, and #28 stores BM25 postings at upsert instead of re-tokenizing every candidate on every query (scores are bit-identical). At 50k without a filter, `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH` went from 118 / 383 / 395 ms (#24) to 33 / 33 / 48 ms, and the common-term query from 311 / 323 ms to 105 / 123 ms. Upsert is about 20% slower (7.6 s → 8.9 s at 50k) because it writes the postings. A `.duckdb` file created before #28 keeps working: BM25 falls back to re-tokenizing until the next upsert into that collection builds its postings. What remains: the DuckDB scan with cosine scoring dominates `SIMILAR TO`, and a postfilter (`optimize=False`) still builds a hit for every row because the in-memory predicate needs one.
+> **Result**: latency grows linearly with the collection, but the per-query work keeps shrinking. #26 builds a `SearchHit` only for the top-k candidates, and #28 stores BM25 postings at upsert instead of re-tokenizing every candidate on every query (scores are bit-identical). #43 pushes the `SIMILAR TO` sort and `LIMIT` into DuckDB, and #44 (late materialization) has `KEYWORD MATCH` / `HYBRID MATCH` scan only `chunk_id`, the cosine score and the token count, then fetch full rows for the top k alone; both return exactly the rows of a full scan. At 50k without a filter, `SIMILAR TO` / `KEYWORD MATCH` / `HYBRID MATCH` went from 118 / 383 / 395 ms (#24) to 33 / 33 / 48 ms (#28) and now **18 / 16 / 39 ms** (#43: `SIMILAR TO` 31 → 18 ms; #44: `KEYWORD MATCH` / `HYBRID MATCH` 32 / 47 → 16 / 39 ms). The backend prefilter went from 15 / 13 / 23 ms to 10 / 9 / 18 ms, and the common-term query from 311 / 323 ms (#24) to 89 / 112 ms. Upsert is about 20% slower than before #28 (7.6 s → 8.9 s at 50k) because it writes the postings. A `.duckdb` file created before #28 keeps working: BM25 falls back to re-tokenizing until the next upsert into that collection builds its postings. What remains: the DuckDB scan with cosine scoring is now nearly all of `SIMILAR TO` (97% at 50k); a postfilter (`optimize=False`) still builds a hit for every row because the in-memory predicate needs one; and at 1k the backend prefilter pays a small fixed cost (0.6 / 0.9 / 1.3 → 0.9 / 1.1 / 1.4 ms) for the pushed-down sort and the extra statement, which ~200 rows do not pay back. The rules stay threshold-free; size-based choices are left to a future statistics-based optimizer.
 
 Ran it with Ollama or another real model? Please share your numbers in the [Community Benchmarks thread (#17)](https://github.com/jinwoo1125/ragsql/issues/17).
 
