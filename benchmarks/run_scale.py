@@ -61,7 +61,8 @@ _BUCKETS: list[tuple[str, Callable[[str, str], bool]]] = [
     ),
     # Self time of DuckDBBackend.query(): CPython 3.12 inlines its list comprehensions
     # (cosine-score list, hybrid fusion), so they have no frame of their own.
-    ("query() self", lambda f, n: n == "query" and f.endswith("duckdb.py")),
+    # (_query_late: the keyword/hybrid late-materialization path, same idea.)
+    ("query() self", lambda f, n: n in ("query", "_query_late") and f.endswith("duckdb.py")),
 ]
 
 
