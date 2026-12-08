@@ -51,7 +51,10 @@ _BUCKETS: list[tuple[str, Callable[[str, str], bool]]] = [
     ("postfilter", lambda f, n: n == "_matches_predicate_in_memory"),
     ("BM25 (Python)", lambda f, n: n == "_bm25_scores"),
     ("normalize", lambda f, n: n == "_normalize_scores"),
-    ("sort", lambda f, n: f == "~" and "'sort' of 'list'" in n),
+    (
+        "sort/top-k",
+        lambda f, n: n == "nlargest" or (f == "~" and ("'sort' of 'list'" in n or "sorted" in n)),
+    ),
     # Self time of DuckDBBackend.query(): CPython 3.12 inlines its list comprehensions
     # (cosine-score list, hybrid fusion), so they have no frame of their own.
     ("query() self", lambda f, n: n == "query" and f.endswith("duckdb.py")),

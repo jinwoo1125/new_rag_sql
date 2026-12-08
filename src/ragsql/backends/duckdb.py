@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import operator
@@ -425,42 +426,56 @@ class DuckDBBackend:
             params = [[float(x) for x in query_embedding], *params]
         rows = self._conn.execute(sql, params).fetchall()
 
-        hits = [self._row_to_hit(r, score=0.0) for r in rows]
+        if search is None:
+            hits = [self._row_to_hit(r, score=0.0) for r in rows]
+            if plan.metadata_filter is not None and plan.filter_mode == "postfilter":
+                hits = [h for h in hits if _matches_predicate_in_memory(plan.metadata_filter, h)]
+            hits = order_hits(plan, hits)
+            if plan.candidate_limit is not None:
+                hits = hits[: plan.candidate_limit]
+            return hits
+
         vec = [_finite(r[5]) for r in rows] if has_vec else [0.0] * len(rows)
         # Postfilter runs *before* scoring, so BM25 IDF/avgdl and hybrid min-max
-        # normalization see exactly the rows prefilter would.
+        # normalization see exactly the rows prefilter would. The in-memory predicate
+        # needs real hits, so only this path materializes every fetched row.
+        filtered_hits: list[SearchHit] | None = None
         if plan.metadata_filter is not None and plan.filter_mode == "postfilter":
+            all_hits = [self._row_to_hit(r, score=0.0) for r in rows]
             keep = [
                 i
-                for i, h in enumerate(hits)
+                for i, h in enumerate(all_hits)
                 if _matches_predicate_in_memory(plan.metadata_filter, h)
             ]
-            hits = [hits[i] for i in keep]
+            filtered_hits = [all_hits[i] for i in keep]
+            rows = [rows[i] for i in keep]
             vec = [vec[i] for i in keep]
 
-        if search is None:
-            hits = order_hits(plan, hits)
+        if search.kind == "similar":
+            scores = vec
+        elif search.kind == "keyword":
+            scores = _bm25_scores(search.query, [str(r[3]) for r in rows])
+        elif search.kind == "hybrid":
+            bm25_norm = _normalize_scores(_bm25_scores(search.query, [str(r[3]) for r in rows]))
+            vw = plan.vector_weight if plan.vector_weight is not None else 0.7
+            bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
+            scores = [
+                (vw * vn + bw * bn) / (vw + bw)
+                for vn, bn in zip(_normalize_scores(vec), bm25_norm, strict=True)
+            ]
         else:
-            if search.kind == "similar":
-                scores = vec
-            elif search.kind == "keyword":
-                scores = _bm25_scores(search.query, [h.content for h in hits])
-            elif search.kind == "hybrid":
-                bm25_norm = _normalize_scores(_bm25_scores(search.query, [h.content for h in hits]))
-                vw = plan.vector_weight if plan.vector_weight is not None else 0.7
-                bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
-                scores = [
-                    (vw * vn + bw * bn) / (vw + bw)
-                    for vn, bn in zip(_normalize_scores(vec), bm25_norm, strict=True)
-                ]
-            else:
-                raise ValueError(f"Unsupported search kind: {search.kind}")
-            hits = [replace(h, score=sc) for h, sc in zip(hits, scores, strict=True)]
-            hits.sort(key=lambda h: h.score, reverse=True)
+            raise ValueError(f"Unsupported search kind: {search.kind}")
 
-        if plan.candidate_limit is not None:
-            hits = hits[: plan.candidate_limit]
-        return hits
+        # Pick the candidates by score *before* building hits: heapq.nlargest is documented
+        # to equal sorted(..., reverse=True)[:k], so ties keep scan order as before.
+        k = plan.candidate_limit
+        if k is None or k >= len(rows):
+            order = sorted(range(len(rows)), key=scores.__getitem__, reverse=True)
+        else:
+            order = heapq.nlargest(k, range(len(rows)), key=scores.__getitem__)
+        if filtered_hits is not None:
+            return [replace(filtered_hits[i], score=scores[i]) for i in order]
+        return [self._row_to_hit(rows[i], score=scores[i]) for i in order]
 
     def _row_to_hit(self, row: tuple[Any, ...], score: float) -> SearchHit:
         raw_meta = row[4]
