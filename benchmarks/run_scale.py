@@ -42,6 +42,9 @@ SEARCH_KINDS: list[tuple[str, str]] = [
     ("HYBRID MATCH", "content HYBRID MATCH '{q}' (vector_weight = 0.6, bm25_weight = 0.4)"),
 ]
 
+# Matches every distractor chunk, so BM25 has to score (almost) the whole collection.
+COMMON_QUERY = "정기 회의 일정 공유"
+
 # Profile buckets: cumulative time of these (non-nested) call subtrees.
 _BUCKETS: list[tuple[str, Callable[[str, str], bool]]] = [
     ("parse+plan", lambda f, n: n in ("parse", "build_plan") and "ragsql" in f),
@@ -235,6 +238,7 @@ def main(argv: list[str] | None = None) -> None:
     upsert_rows: list[str] = []
     query_rows: list[str] = []
     prefilter_rows: list[str] = []
+    common_rows: list[str] = []
     largest: tuple[int, Engine, DuckDBBackend] | None = None
 
     for size in sorted(sizes):
@@ -272,6 +276,16 @@ def main(argv: list[str] | None = None) -> None:
             avg, p95 = _measure_backend_prefilter(backend, embedder, pre_sqls)
             prefilter_rows.append(f"| {n:,} | `{label}` | {avg:.1f} ms | {p95:.1f} ms |")
 
+        for label, tmpl in SEARCH_KINDS[1:]:  # keyword / hybrid with a common-term query
+            cells = []
+            for filtered in (False, True):
+                case = EvalCase(COMMON_QUERY, "hr", "")
+                avg, p95 = _measure(
+                    engine, [_sql(tmpl, case, filtered=filtered, limit=args.limit)] * n_samples
+                )
+                cells.append(f"{avg:.1f} ms | {p95:.1f} ms")
+            common_rows.append(f"| {n:,} | `{label}` | {' | '.join(cells)} |")
+
         if largest is not None:
             largest[1].close()
         largest = (n, engine, backend)
@@ -291,6 +305,11 @@ def main(argv: list[str] | None = None) -> None:
     print("| Chunks | Search | Avg | p95 |")
     print("| ---: | :--- | ---: | ---: |")
     print("\n".join(prefilter_rows))
+
+    print(f"\n=== Common-term query '{COMMON_QUERY}' (matches every distractor) ===")
+    print("| Chunks | Search | No filter avg | No filter p95 | Filter avg | Filter p95 |")
+    print("| ---: | :--- | ---: | ---: | ---: | ---: |")
+    print("\n".join(common_rows))
 
     assert largest is not None
     n, engine, backend = largest

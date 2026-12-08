@@ -28,6 +28,9 @@ _TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]+")
 _HANGUL_RE = re.compile(r"[가-힣]")
 _BUILTIN_COLUMNS = frozenset({"chunk_id", "doc_id", "source", "content"})
 _REGISTRY_TABLE = "_ragsql_collections"
+# Bump when _tokenize changes: collections indexed with another version fall back to
+# Python BM25 until their next upsert rebuilds the postings.
+_BM25_INDEX_VERSION = 1
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
     "=": operator.eq,
     "!=": operator.ne,
@@ -53,6 +56,31 @@ def _validate_ident(name: str) -> str:
 
 def _table_name(collection: str) -> str:
     return f"col_{_validate_ident(collection)}"
+
+
+def _postings_table(collection: str) -> str:
+    # A prefix no collection table can have: `col_*` never starts with `bm25_`.
+    return f"bm25_{_validate_ident(collection)}"
+
+
+def _postings_rows(
+    chunks: Sequence[tuple[str, str, str]],
+) -> tuple[list[str], list[str], list[str], list[int], list[int]]:
+    """Tokenize (chunk_id, doc_id, content) once: postings columns + per-chunk token counts."""
+    ids: list[str] = []
+    docs: list[str] = []
+    terms: list[str] = []
+    tfs: list[int] = []
+    lengths: list[int] = []
+    for chunk_id, doc_id, content in chunks:
+        tokens = _tokenize(content)
+        lengths.append(len(tokens))
+        for term, tf in Counter(tokens).items():
+            ids.append(chunk_id)
+            docs.append(doc_id)
+            terms.append(term)
+            tfs.append(tf)
+    return ids, docs, terms, tfs, lengths
 
 
 def _tokenize(text: str) -> list[str]:
@@ -105,6 +133,59 @@ def _bm25_scores(
             denom = freq + k1 * (1.0 - b + b * (doc_len / avgdl))
             score += idf * (freq * (k1 + 1.0)) / denom
         scores.append(score)
+    return scores
+
+
+def _bm25_scores_from_postings(
+    query: str,
+    chunk_ids: Sequence[str],
+    lengths: Sequence[int],
+    fetch_postings: Callable[[list[str]], list[tuple[str, str, int]]],
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> list[float]:
+    """Same scores as `_bm25_scores(query, contents)`, bit for bit, from stored postings.
+
+    `chunk_ids`/`lengths` describe the candidate rows (the BM25 collection: df and avgdl
+    are over these only). `fetch_postings(terms)` returns (chunk_id, term, tf) for the
+    distinct query terms across the whole collection; non-candidates are ignored.
+    """
+    if not chunk_ids:
+        return []
+    query_terms = _tokenize(query)
+    if not query_terms:
+        return [0.0] * len(chunk_ids)
+    doc_count = len(chunk_ids)
+    avgdl = sum(lengths) / doc_count
+    if avgdl == 0.0:
+        return [0.0] * doc_count
+
+    postings = fetch_postings(list(dict.fromkeys(query_terms)))
+    if not postings:
+        return [0.0] * doc_count
+    position = {cid: i for i, cid in enumerate(chunk_ids)}
+    df: Counter[str] = Counter()
+    doc_tfs: dict[int, dict[str, int]] = {}
+    for chunk_id, term, tf in postings:
+        i = position.get(chunk_id)
+        if i is None:
+            continue
+        doc_tfs.setdefault(i, {})[term] = tf
+        df[term] += 1
+
+    scores = [0.0] * doc_count
+    for i, tf in doc_tfs.items():
+        doc_len = lengths[i]
+        score = 0.0
+        for term in query_terms:  # same order and duplicates as _bm25_scores
+            freq = tf.get(term, 0)
+            if freq == 0:
+                continue
+            term_df = df[term]
+            idf = math.log((doc_count - term_df + 0.5) / (term_df + 0.5) + 1.0)
+            denom = freq + k1 * (1.0 - b + b * (doc_len / avgdl))
+            score += idf * (freq * (k1 + 1.0)) / denom
+        scores[i] = score
     return scores
 
 
@@ -201,15 +282,19 @@ def _matches_predicate_in_memory(pred: Predicate, hit: SearchHit) -> bool:
     raise ValueError(f"Unsupported filter predicate: {type(pred).__name__}")
 
 
-def _build_select_sql(plan: SelectPlan) -> tuple[str, list[Any]]:
-    """The one SQL statement both query() runs and explain_sql() shows.
+def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[str, list[Any]]:
+    """The candidate SQL statement both query() runs and explain_sql() shows.
 
     Returns the SQL and its WHERE params; a vector search's query embedding is bound
     first. LIMIT is applied in Python after scoring/ordering, so it is never in the SQL.
+    With a BM25 index, keyword/hybrid search also reads each row's token count, and
+    query() runs one more statement to look up the query terms' postings.
     """
     cols = "chunk_id, doc_id, source, content, metadata"
     if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
         cols += ", list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score"
+    if bm25_indexed and plan.search is not None and plan.search.kind in ("keyword", "hybrid"):
+        cols += ", bm25_len"
     where_sql = ""
     params: list[Any] = []
     if plan.metadata_filter is not None and plan.filter_mode != "postfilter":
@@ -239,6 +324,9 @@ class DuckDBBackend:
         )
         self._conn.execute(
             f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS embed_dim INTEGER'
+        )
+        self._conn.execute(
+            f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS bm25_version INTEGER'
         )
 
     def _ensure_collection(
@@ -274,10 +362,13 @@ class DuckDBBackend:
                 source VARCHAR NOT NULL,
                 content VARCHAR NOT NULL,
                 embedding DOUBLE[] NOT NULL,
-                metadata JSON NOT NULL
+                metadata JSON NOT NULL,
+                bm25_len INTEGER
             )
             """
         )
+        # Tables created before BM25 postings existed lack the token-count column.
+        self._conn.execute(f'ALTER TABLE "{tbl}" ADD COLUMN IF NOT EXISTS bm25_len INTEGER')
         self._conn.execute(
             f'INSERT OR IGNORE INTO "{_REGISTRY_TABLE}" (name, embed_model, embed_dim) '
             "VALUES (?, ?, ?)",
@@ -290,6 +381,40 @@ class DuckDBBackend:
                 [embed_dim, collection],
             )
         return tbl
+
+    def _bm25_indexed(self, collection: str) -> bool:
+        """True if the collection's BM25 postings were built with the current tokenizer."""
+        row = self._conn.execute(
+            f'SELECT bm25_version FROM "{_REGISTRY_TABLE}" WHERE name = ?', [collection]
+        ).fetchone()
+        return row is not None and row[0] == _BM25_INDEX_VERSION
+
+    def _insert_postings(
+        self, collection: str, ids: list[str], docs: list[str], terms: list[str], tfs: list[int]
+    ) -> None:
+        if not ids:
+            return
+        self._conn.execute(
+            f'INSERT INTO "{_postings_table(collection)}" '
+            "SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), "
+            "unnest(?::INTEGER[])",
+            [ids, docs, terms, tfs],
+        )
+
+    def _rebuild_postings(self, collection: str) -> None:
+        """(Re)index every row of a collection; call inside the upsert transaction."""
+        tbl = _table_name(collection)
+        rows = self._conn.execute(f'SELECT chunk_id, doc_id, content FROM "{tbl}"').fetchall()
+        ids, docs, terms, tfs, lengths = _postings_rows(rows)
+        self._conn.execute(f'DELETE FROM "{_postings_table(collection)}"')
+        self._insert_postings(collection, ids, docs, terms, tfs)
+        if rows:
+            self._conn.execute(
+                f'UPDATE "{tbl}" SET bm25_len = l.n FROM '
+                "(SELECT unnest(?::VARCHAR[]) AS id, unnest(?::INTEGER[]) AS n) AS l "
+                f'WHERE "{tbl}".chunk_id = l.id',
+                [[r[0] for r in rows], lengths],
+            )
 
     def collection_embed_model(self, collection: str) -> str | None:
         """Embedding model recorded at ingest (None: provider default or no such collection)."""
@@ -334,6 +459,9 @@ class DuckDBBackend:
         tbl = self._ensure_collection(collection, embed_model, embed_dim=embed_dim)
         if not chunks:
             return 0
+        ids, docs, terms, tfs, lengths = _postings_rows(
+            [(c.chunk_id, c.doc_id, c.content) for c in chunks]
+        )
         rows = [
             (
                 c.chunk_id,
@@ -342,26 +470,51 @@ class DuckDBBackend:
                 c.content,
                 [float(x) for x in c.embedding],
                 json.dumps(c.metadata, ensure_ascii=False),
+                n_tokens,
             )
-            for c in chunks
+            for c, n_tokens in zip(chunks, lengths, strict=True)
         ]
         doc_ids = sorted({c.doc_id for c in chunks})
-        # Re-ingesting a document replaces all of its chunks, so a shrunken file leaves no
-        # stale tail; one transaction so a failed insert cannot lose the old chunks.
+        doc_placeholders = ", ".join("?" for _ in doc_ids)
+        postings = _postings_table(collection)
+        indexed = self._bm25_indexed(collection)
+        was_empty = False
+        # Re-ingesting a document replaces all of its chunks (and postings), so a shrunken
+        # file leaves no stale tail; one transaction so a failed insert loses nothing.
         self._conn.begin()
         try:
             self._conn.execute(
-                f'DELETE FROM "{tbl}" WHERE doc_id IN ({", ".join("?" for _ in doc_ids)})',
-                doc_ids,
+                f'CREATE TABLE IF NOT EXISTS "{postings}" ('
+                "chunk_id VARCHAR NOT NULL, doc_id VARCHAR NOT NULL, "
+                "term VARCHAR NOT NULL, tf INTEGER NOT NULL)"
             )
+            self._conn.execute(f'DELETE FROM "{tbl}" WHERE doc_id IN ({doc_placeholders})', doc_ids)
+            if not indexed:
+                count_row = self._conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+                was_empty = count_row is not None and count_row[0] == 0
             self._conn.executemany(
                 f"""
                 INSERT INTO "{tbl}"
-                (chunk_id, doc_id, source, content, embedding, metadata)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (chunk_id, doc_id, source, content, embedding, metadata, bm25_len)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
+            if indexed:
+                self._conn.execute(
+                    f'DELETE FROM "{postings}" WHERE doc_id IN ({doc_placeholders})', doc_ids
+                )
+                self._insert_postings(collection, ids, docs, terms, tfs)
+            else:
+                if was_empty:  # nothing else to index: just the new chunks
+                    self._conn.execute(f'DELETE FROM "{postings}"')
+                    self._insert_postings(collection, ids, docs, terms, tfs)
+                else:  # legacy or stale index: index the whole collection once
+                    self._rebuild_postings(collection)
+                self._conn.execute(
+                    f'UPDATE "{_REGISTRY_TABLE}" SET bm25_version = ? WHERE name = ?',
+                    [_BM25_INDEX_VERSION, collection],
+                )
             self._conn.commit()
         except BaseException:
             self._conn.rollback()
@@ -388,6 +541,7 @@ class DuckDBBackend:
             return False
         tbl = _table_name(collection)
         self._conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+        self._conn.execute(f'DROP TABLE IF EXISTS "{_postings_table(collection)}"')
         self._conn.execute(
             f'DELETE FROM "{_REGISTRY_TABLE}" WHERE name = ?',
             [collection],
@@ -395,7 +549,14 @@ class DuckDBBackend:
         return True
 
     def explain_sql(self, plan: SelectPlan) -> str:
-        return _build_select_sql(plan)[0]
+        return _build_select_sql(plan, bm25_indexed=self._uses_postings(plan))[0]
+
+    def _uses_postings(self, plan: SelectPlan) -> bool:
+        return (
+            plan.search is not None
+            and plan.search.kind in ("keyword", "hybrid")
+            and self._bm25_indexed(plan.collection)
+        )
 
     def query(
         self,
@@ -411,7 +572,8 @@ class DuckDBBackend:
             raise KeyError(f"Collection '{plan.collection}' does not exist")
 
         search = plan.search
-        sql, params = _build_select_sql(plan)
+        use_postings = self._uses_postings(plan)
+        sql, params = _build_select_sql(plan, bm25_indexed=use_postings)
         has_vec = search is not None and search.kind in ("similar", "hybrid")
         if has_vec:
             if query_embedding is None:
@@ -451,12 +613,27 @@ class DuckDBBackend:
             rows = [rows[i] for i in keep]
             vec = [vec[i] for i in keep]
 
+        def bm25() -> list[float]:
+            assert search is not None
+            if not use_postings:
+                return _bm25_scores(search.query, [str(r[3]) for r in rows])
+            return _bm25_scores_from_postings(
+                search.query,
+                [str(r[0]) for r in rows],
+                [int(r[-1] or 0) for r in rows],
+                lambda terms: self._conn.execute(
+                    f'SELECT chunk_id, term, tf FROM "{_postings_table(plan.collection)}" '
+                    "WHERE term IN (SELECT unnest(?::VARCHAR[]))",
+                    [terms],
+                ).fetchall(),
+            )
+
         if search.kind == "similar":
             scores = vec
         elif search.kind == "keyword":
-            scores = _bm25_scores(search.query, [str(r[3]) for r in rows])
+            scores = bm25()
         elif search.kind == "hybrid":
-            bm25_norm = _normalize_scores(_bm25_scores(search.query, [str(r[3]) for r in rows]))
+            bm25_norm = _normalize_scores(bm25())
             vw = plan.vector_weight if plan.vector_weight is not None else 0.7
             bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
             scores = [
