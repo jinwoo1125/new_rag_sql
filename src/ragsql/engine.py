@@ -423,7 +423,7 @@ class Engine:
         hits = self.backend.query(plan, query_embedding=query_embedding)
         if trace is not None:
             mode = plan.filter_mode or "none"
-            search_kind = plan.search.kind if plan.search else "scan"
+            search_kind = _search_label(plan)
             trace.append(
                 ExplainStep(
                     name="BackendRetrieval",
@@ -687,6 +687,15 @@ def _order_by_detail(plan: SelectPlan) -> str:
     return f"{name} {plan.order_by.direction}"
 
 
+def _search_label(plan: SelectPlan) -> str:
+    """Search kind for EXPLAIN; RRF fusion is spelled out, the default output is unchanged."""
+    if plan.search is None:
+        return "scan"
+    if plan.hybrid_fusion == "rrf":
+        return f"hybrid(fusion=rrf, rrf_k={plan.rrf_k})"
+    return plan.search.kind
+
+
 def _select_cache_scope(plan: SelectPlan) -> str:
     search = plan.search
     return repr(
@@ -700,6 +709,8 @@ def _select_cache_scope(plan: SelectPlan) -> str:
             _normalize_query(search.query) if search and search.kind != "similar" else None,
             plan.vector_weight,
             plan.bm25_weight,
+            plan.hybrid_fusion,
+            plan.rrf_k,
             plan.candidate_limit,
             plan.rerank,
             plan.order_by,
@@ -800,7 +811,7 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
             assert plan.search is not None
             steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
         mode = plan.filter_mode or "none"
-        search_kind = plan.search.kind if plan.search else "scan"
+        search_kind = _search_label(plan)
         steps.append(
             ExplainStep(
                 name="BackendRetrieval",

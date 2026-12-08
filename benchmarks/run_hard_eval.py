@@ -590,6 +590,13 @@ STRATEGIES: list[tuple[str, Callable[[HardCase], str]]] = [
         ),
     ),
     (
+        "Hybrid RRF (0.6/0.4, k=60)",  # same weights: the fusion method is the only change
+        lambda c: (
+            f"SELECT chunk_id FROM bench WHERE content HYBRID MATCH '{c.query}' "
+            f"(vector_weight = 0.6, bm25_weight = 0.4, fusion = 'rrf', rrf_k = 60) LIMIT {K}"
+        ),
+    ),
+    (
         "Hybrid + Rerank (TOP 5)",
         lambda c: (
             f"SELECT chunk_id FROM bench WHERE content HYBRID MATCH '{c.query}' "
