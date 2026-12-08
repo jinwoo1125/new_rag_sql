@@ -193,7 +193,10 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
 
 
 def split_statements(script: str) -> list[str]:
-    """Split a script on semicolons outside single-quoted strings and `--` line comments."""
+    """Split a script on semicolons outside single-quoted strings and `--` line comments.
+
+    Inside a string, `''` and backslash escapes (`\\'`, `\\\\`) are kept as in the grammar.
+    """
     statements: list[str] = []
     buf: list[str] = []
     in_quote = False
@@ -203,6 +206,10 @@ def split_statements(script: str) -> list[str]:
         if not in_quote and script.startswith("--", i):
             end = script.find("\n", i)
             i = len(script) if end == -1 else end  # drop the comment, keep the newline
+            continue
+        if in_quote and ch == "\\":
+            buf.append(script[i : i + 2])  # backslash escape, as in the grammar's STRING
+            i += 2
             continue
         if ch == "'":
             buf.append(ch)
@@ -241,6 +248,9 @@ def split_complete_statements(text: str) -> tuple[list[str], str]:
             i = len(text) if end == -1 else end
             continue
         ch = text[i]
+        if in_quote and ch == "\\":
+            i += 2  # backslash escape, as in the grammar's STRING
+            continue
         if ch == "'":
             if in_quote and i + 1 < len(text) and text[i + 1] == "'":
                 i += 2
@@ -279,12 +289,13 @@ def run_repl(engine: Engine, inp: TextIO, out: TextIO, err: TextIO) -> int:
         stripped = line.strip()
         if not buffer and stripped in (".exit", ".quit", "exit", "quit"):
             break
-        if not buffer and not stripped:
-            continue
+        if not buffer and not split_statements(line):
+            continue  # blank or comment-only line: nothing to continue
         buffer.append(line)
         statements, rest = split_complete_statements("".join(buffer))
         if statements:
-            buffer = [rest] if rest.strip() else []
+            # A trailing `-- comment` is not the start of another statement.
+            buffer = [rest] if split_statements(rest) else []
             for stmt in statements:
                 try:
                     result = engine.execute(stmt)
@@ -356,6 +367,8 @@ def main(
     args = parser.parse_args(argv)
     if args.reranker == "mock" and args.rerank_model:
         parser.error("--rerank-model needs --reranker cohere or jina")
+    if args.provider == "mock" and (args.embed_model or args.llm_model):
+        parser.error("--embed-model/--llm-model need --provider ollama or openai")
 
     in_stream = inp or sys.stdin
     out_stream = out or sys.stdout
@@ -386,7 +399,11 @@ def main(
         if args.command is not None:
             return run_script(engine, args.command, out_stream, err_stream)
         if args.file is not None:
-            script = args.file.read_text(encoding="utf-8")
+            try:
+                script = args.file.read_text(encoding="utf-8")
+            except EXPECTED_ERRORS as exc:  # missing/unreadable file, invalid UTF-8
+                err_stream.write(f"Error: {exc}\n")
+                return 1
             return run_script(engine, script, out_stream, err_stream)
         return run_repl(engine, in_stream, out_stream, err_stream)
     finally:

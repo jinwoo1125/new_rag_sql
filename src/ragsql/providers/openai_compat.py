@@ -152,7 +152,14 @@ class OpenAICompatLLMProvider:
             api_key=self._api_key,
             timeout=self.timeout,
         )
-        return str(resp["choices"][0]["message"]["content"]).strip()
+        choices = resp.get("choices") if isinstance(resp, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise ValueError(f"LLM response from {self.base_url} has no choices")
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            raise ValueError(f"LLM response from {self.base_url} has no text content")
+        return content.strip()
 
 
 class HTTPRerankerProvider:

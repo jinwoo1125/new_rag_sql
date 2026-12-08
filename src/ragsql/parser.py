@@ -53,8 +53,24 @@ class ParseError(ValueError):
 
 
 def _unquote_sql_string(raw: str) -> str:
+    """Undo `''`, `\\'` and `\\\\` escapes; any other backslash is kept as written.
+
+    Keeping e.g. `\\d` or `C:\\docs` literal leaves regex-like text and Windows paths as
+    the user typed them.
+    """
     inner = raw[1:-1]
-    return inner.replace("''", "'").replace("\\'", "'")
+    out: list[str] = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        nxt = inner[i + 1] if i + 1 < len(inner) else ""
+        if (ch == "'" and nxt == "'") or (ch == "\\" and nxt in ("'", "\\")):
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 class _AstTransformer(Transformer[Token, Any]):
