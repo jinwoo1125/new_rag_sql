@@ -157,9 +157,7 @@ def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
         ]
         if result.citations:
             lines.append("\nCitations:")
-            cit_rows = [
-                (c.chunk_id, c.source, f"{c.score:.4f}") for c in result.citations
-            ]
+            cit_rows = [(c.chunk_id, c.source, f"{c.score:.4f}") for c in result.citations]
             lines.append(_format_table(["chunk_id", "source", "score"], cit_rows))
         return "\n".join(lines)
 

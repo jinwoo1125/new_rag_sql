@@ -52,7 +52,8 @@ _BUCKETS: list[tuple[str, Callable[[str, str], bool]]] = [
     ("DuckDB fetch", lambda f, n: n.startswith("_duckdb_")),
     ("result build", lambda f, n: n == "_row_to_hit" or (n == "replace" and "dataclasses" in f)),
     ("postfilter", lambda f, n: n == "_matches_predicate_in_memory"),
-    ("BM25 (Python)", lambda f, n: n == "_bm25_scores"),
+    # Postings path: its lookup query is subtracted below and counted as DuckDB fetch.
+    ("BM25 (Python)", lambda f, n: n in ("_bm25_scores", "_bm25_scores_from_postings")),
     ("normalize", lambda f, n: n == "_normalize_scores"),
     (
         "sort/top-k",
@@ -200,6 +201,10 @@ def _profile(engine: Engine, backend: DuckDBBackend, sql: str) -> tuple[float, d
                 # count, except query(), which contains the others: use its self time.
                 buckets[name] += tt if name == "query() self" else ct
                 break
+    postings_fetch = sum(
+        v[3] for (f, _l, n), v in raw.items() if n == "fetch_postings" and f.endswith("duckdb.py")
+    )
+    buckets["BM25 (Python)"] -= postings_fetch  # its _duckdb_* calls are already counted
     buckets["other"] = max(0.0, total - sum(buckets.values()))
     return total * 1000.0, {k: v * 1000.0 for k, v in buckets.items()}
 

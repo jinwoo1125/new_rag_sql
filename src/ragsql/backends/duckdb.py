@@ -613,6 +613,13 @@ class DuckDBBackend:
             rows = [rows[i] for i in keep]
             vec = [vec[i] for i in keep]
 
+        def fetch_postings(terms: list[str]) -> list[tuple[str, str, int]]:
+            return self._conn.execute(
+                f'SELECT chunk_id, term, tf FROM "{_postings_table(plan.collection)}" '
+                "WHERE term IN (SELECT unnest(?::VARCHAR[]))",
+                [terms],
+            ).fetchall()
+
         def bm25() -> list[float]:
             assert search is not None
             if not use_postings:
@@ -621,11 +628,7 @@ class DuckDBBackend:
                 search.query,
                 [str(r[0]) for r in rows],
                 [int(r[-1] or 0) for r in rows],
-                lambda terms: self._conn.execute(
-                    f'SELECT chunk_id, term, tf FROM "{_postings_table(plan.collection)}" '
-                    "WHERE term IN (SELECT unnest(?::VARCHAR[]))",
-                    [terms],
-                ).fetchall(),
+                fetch_postings,
             )
 
         if search.kind == "similar":

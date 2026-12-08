@@ -604,8 +604,7 @@ class Engine:
 
         citations = (
             tuple(
-                Citation(chunk_id=h.chunk_id, source=h.source, score=h.score)
-                for h in context_hits
+                Citation(chunk_id=h.chunk_id, source=h.source, score=h.score) for h in context_hits
             )
             if plan.with_citations
             else ()
