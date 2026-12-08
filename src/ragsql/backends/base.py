@@ -42,8 +42,15 @@ def order_hits(plan: SelectPlan, hits: list[SearchHit]) -> list[SearchHit]:
         return hits
     expr = plan.order_by.expr
     reverse = plan.order_by.direction == "DESC"
-    score_aliases = {p.alias for p in plan.projections if isinstance(p.expr, ScoreExpr)}
-    if isinstance(expr, ScoreExpr) or expr.name in score_aliases:
+    # Names under which the projection exposes the search score: SCORE() AS <alias>, and
+    # `score` itself for SELECT * or an unaliased SCORE() (see engine._project_hits). A plain
+    # scan has no search score, so there `score` stays an ordinary metadata field.
+    score_names = {
+        p.alias or "score"
+        for p in plan.projections
+        if isinstance(p.expr, ScoreExpr) or (p.expr == "*" and plan.search is not None)
+    }
+    if isinstance(expr, ScoreExpr) or expr.name in score_names:
         return sorted(hits, key=lambda h: h.score, reverse=reverse)
     field_name = expr.name
     for projection in plan.projections:
@@ -54,8 +61,14 @@ def order_hits(plan: SelectPlan, hits: list[SearchHit]) -> list[SearchHit]:
     missing = [h for h in hits if hit_field(h, field_name) is None]
 
     def key(h: SearchHit) -> tuple[int, Any]:
+        # Numbers, then booleans, then everything else as text. bool is an int subclass,
+        # but like the backend's filter type classes it never compares equal to 0/1.
         v = hit_field(h, field_name)
-        return (0, v) if isinstance(v, int | float) else (1, str(v))  # numbers before strings
+        if isinstance(v, bool):
+            return (1, v)
+        if isinstance(v, int | float):
+            return (0, v)
+        return (2, str(v))
 
     return sorted(present, key=key, reverse=reverse) + missing
 
