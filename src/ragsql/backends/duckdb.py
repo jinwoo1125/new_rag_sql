@@ -31,6 +31,9 @@ _REGISTRY_TABLE = "_ragsql_collections"
 # Bump when _tokenize changes: collections indexed with another version fall back to
 # Python BM25 until their next upsert rebuilds the postings.
 _BM25_INDEX_VERSION = 1
+# With this few candidates, re-tokenizing them is cheaper than a postings lookup (whose
+# cost follows how common the query terms are in the whole collection).
+_BM25_POSTINGS_MIN_CANDIDATES = 200
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
     "=": operator.eq,
     "!=": operator.ne,
@@ -478,6 +481,13 @@ class DuckDBBackend:
         doc_placeholders = ", ".join("?" for _ in doc_ids)
         postings = _postings_table(collection)
         indexed = self._bm25_indexed(collection)
+        if indexed:
+            # An older ragsql writing to this file leaves rows without a token count or
+            # postings; reindex the whole collection once to heal it.
+            missing = self._conn.execute(
+                f'SELECT COUNT(*) FROM "{tbl}" WHERE bm25_len IS NULL'
+            ).fetchone()
+            indexed = missing is None or missing[0] == 0
         was_empty = False
         # Re-ingesting a document replaces all of its chunks (and postings), so a shrunken
         # file leaves no stale tail; one transaction so a failed insert loses nothing.
@@ -614,21 +624,30 @@ class DuckDBBackend:
             vec = [vec[i] for i in keep]
 
         def fetch_postings(terms: list[str]) -> list[tuple[str, str, int]]:
-            return self._conn.execute(
+            sql = (
                 f'SELECT chunk_id, term, tf FROM "{_postings_table(plan.collection)}" '
-                "WHERE term IN (SELECT unnest(?::VARCHAR[]))",
-                [terms],
-            ).fetchall()
+                "WHERE term IN (SELECT unnest(?::VARCHAR[]))"
+            )
+            params: list[Any] = [terms]
+            if plan.metadata_filter is not None:
+                # Only the candidates' postings, so a selective filter does not pay for
+                # every posting of a common term in the whole collection.
+                sql += " AND chunk_id IN (SELECT unnest(?::VARCHAR[]))"
+                params.append([str(r[0]) for r in rows])
+            return self._conn.execute(sql, params).fetchall()
 
         def bm25() -> list[float]:
             assert search is not None
-            if not use_postings:
+            lengths = [r[-1] for r in rows] if use_postings else []
+            # Rows written by an older ragsql have no token count (and no postings).
+            if (
+                not use_postings
+                or len(rows) < _BM25_POSTINGS_MIN_CANDIDATES
+                or any(n is None for n in lengths)
+            ):
                 return _bm25_scores(search.query, [str(r[3]) for r in rows])
             return _bm25_scores_from_postings(
-                search.query,
-                [str(r[0]) for r in rows],
-                [int(r[-1] or 0) for r in rows],
-                fetch_postings,
+                search.query, [str(r[0]) for r in rows], lengths, fetch_postings
             )
 
         if search.kind == "similar":

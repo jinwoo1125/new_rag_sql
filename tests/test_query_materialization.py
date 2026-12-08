@@ -12,6 +12,7 @@ import pytest
 
 from ragsql import build_plan, parse
 from ragsql.backends import ChunkRecord, DuckDBBackend, SearchHit
+from ragsql.backends import duckdb as duckdb_backend
 from ragsql.backends.duckdb import (
     _bm25_scores,
     _build_select_sql,
@@ -23,6 +24,13 @@ from ragsql.planner import SelectPlan
 from ragsql.providers import MockEmbeddingProvider
 
 CATS = ("hr", "eng", "fin")
+
+
+@pytest.fixture(autouse=True)
+def _always_use_postings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These corpora are tiny: force the postings path (the small-candidate fallback would
+    otherwise re-tokenize and the tests would not exercise postings at all)."""
+    monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", 0)
 
 
 def _corpus(embedder: MockEmbeddingProvider) -> list[ChunkRecord]:

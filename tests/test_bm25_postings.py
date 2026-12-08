@@ -16,6 +16,13 @@ from ragsql.providers import MockEmbeddingProvider
 EMB = MockEmbeddingProvider(dim=32)
 
 
+@pytest.fixture(autouse=True)
+def _always_use_postings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These corpora are tiny: force the postings path (the small-candidate fallback would
+    otherwise re-tokenize and the tests would not exercise postings at all)."""
+    monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", 0)
+
+
 def _chunk(cid: str, doc: str, text: str, cat: str = "hr") -> ChunkRecord:
     return ChunkRecord(cid, doc, f"{doc}.md", text, EMB.embed([text])[0], {"category": cat})
 
@@ -190,3 +197,50 @@ def test_stale_index_version_falls_back(monkeypatch: pytest.MonkeyPatch) -> None
     assert _run(backend, QUERIES[0])  # falls back to re-tokenizing
     backend.upsert_chunks("c", [_chunk("n0", "n", "연차")])
     assert backend._bm25_indexed("c")
+
+
+def test_postings_path_is_used_and_small_candidate_sets_fall_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    calls: list[int] = []
+    real = duckdb_backend._bm25_scores_from_postings
+
+    def spy(*args: object, **kwargs: object) -> list[float]:
+        calls.append(1)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(duckdb_backend, "_bm25_scores_from_postings", spy)
+    with_postings = _run(backend, QUERIES[0])
+    assert calls == [1]
+    monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", 10)
+    assert _run(backend, QUERIES[0]) == with_postings  # 5 candidates: re-tokenized
+    assert calls == [1]
+
+
+def test_rows_written_by_older_ragsql_fall_back_and_heal() -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    old = _chunk("o0", "o", "연차 이월 예전 버전이 쓴 행")
+    backend._conn.execute(  # pre-#28 INSERT: no bm25_len, no postings
+        'INSERT INTO "col_c" (chunk_id, doc_id, source, content, embedding, metadata) '
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            old.chunk_id,
+            old.doc_id,
+            old.source,
+            old.content,
+            list(old.embedding),
+            '{"category": "hr"}',
+        ],
+    )
+    assert backend._bm25_indexed("c")  # registry still says indexed...
+    _assert_same(backend)  # ...but scores match re-tokenizing, incl. the new row
+    assert any(h.chunk_id == "o0" for h in _run(backend, QUERIES[0]))
+
+    backend.upsert_chunks("c", [_chunk("n0", "n", "연차")])  # next upsert heals
+    nulls = backend._conn.execute('SELECT COUNT(*) FROM "col_c" WHERE bm25_len IS NULL')
+    assert nulls.fetchone() == (0,)
+    assert any(p[0] == "o0" for p in _postings(backend))
+    _assert_same(backend)
