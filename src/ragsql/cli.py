@@ -225,6 +225,35 @@ def split_statements(script: str) -> list[str]:
     return statements
 
 
+def split_complete_statements(text: str) -> tuple[list[str], str]:
+    """Split off the statements already terminated by a top-level `;`.
+
+    Returns them plus the raw unterminated remainder. A `;` inside a quoted string or a
+    `--` comment does not end a statement, so the REPL keeps reading instead of running
+    a half-typed statement.
+    """
+    last_end = -1
+    in_quote = False
+    i = 0
+    while i < len(text):
+        if not in_quote and text.startswith("--", i):
+            end = text.find("\n", i)
+            i = len(text) if end == -1 else end
+            continue
+        ch = text[i]
+        if ch == "'":
+            if in_quote and i + 1 < len(text) and text[i + 1] == "'":
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif ch == ";" and not in_quote:
+            last_end = i
+        i += 1
+    if last_end == -1:
+        return [], text
+    return split_statements(text[: last_end + 1]), text[last_end + 1 :]
+
+
 def run_script(engine: Engine, script: str, out: TextIO, err: TextIO) -> int:
     for stmt in split_statements(script):
         try:
@@ -253,10 +282,10 @@ def run_repl(engine: Engine, inp: TextIO, out: TextIO, err: TextIO) -> int:
         if not buffer and not stripped:
             continue
         buffer.append(line)
-        joined = "".join(buffer)
-        if ";" in joined:
-            buffer = []
-            for stmt in split_statements(joined):
+        statements, rest = split_complete_statements("".join(buffer))
+        if statements:
+            buffer = [rest] if rest.strip() else []
+            for stmt in statements:
                 try:
                     result = engine.execute(stmt)
                     out.write(format_result(result) + "\n")
@@ -312,12 +341,13 @@ def main(
     parser.add_argument("--rerank-model", help="Override the reranker's default model.")
     parser.add_argument("--embed-model", help="Override the provider's embedding model.")
     parser.add_argument("--llm-model", help="Override the provider's LLM model.")
-    parser.add_argument(
+    script_source = parser.add_mutually_exclusive_group()
+    script_source.add_argument(
         "-c",
         "--command",
         help="Execute one or more semicolon-separated RAGSQL statements and exit.",
     )
-    parser.add_argument(
+    script_source.add_argument(
         "-f",
         "--file",
         type=Path,

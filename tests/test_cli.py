@@ -5,7 +5,7 @@ import duckdb
 import pytest
 
 from ragsql.backends import DuckDBBackend
-from ragsql.cli import main, split_statements
+from ragsql.cli import main, split_complete_statements, split_statements
 
 
 def test_split_statements_ignores_semicolon_inside_quotes() -> None:
@@ -103,3 +103,47 @@ def test_explain_rows_without_input_count_has_no_dangling_arrow(
     output = out.getvalue()
     assert "-->" not in output
     assert "[rows: 4 |" in output  # BackendRetrieval step: output count only
+
+
+def test_cli_rejects_command_and_file_together(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["-c", "SHOW COLLECTIONS;", "-f", "examples/demo.sql"])
+    assert exc.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("text", "statements", "rest"),
+    [
+        ("SHOW COLLECTIONS", [], "SHOW COLLECTIONS"),
+        ("SELECT * FROM d WHERE t = 'a;b", [], "SELECT * FROM d WHERE t = 'a;b"),
+        ("SELECT * FROM d WHERE t = 'it''s;'", [], "SELECT * FROM d WHERE t = 'it''s;'"),
+        ("SHOW COLLECTIONS -- later;\n", [], "SHOW COLLECTIONS -- later;\n"),
+        (
+            "SHOW COLLECTIONS; SELECT * FROM d WHERE t = 'x;",
+            ["SHOW COLLECTIONS"],
+            " SELECT * FROM d WHERE t = 'x;",
+        ),
+        ("SELECT * FROM d WHERE t = 'a;b';\n", ["SELECT * FROM d WHERE t = 'a;b'"], "\n"),
+    ],
+)
+def test_split_complete_statements(text: str, statements: list[str], rest: str) -> None:
+    assert split_complete_statements(text) == (statements, rest)
+
+
+def test_repl_waits_for_semicolon_outside_quotes(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    monkeypatch.chdir(repo_root)
+    inp = io.StringIO(
+        "INGEST FROM 'examples/sample_docs/*.md' INTO kb;\n"
+        "SELECT chunk_id FROM kb\n"
+        "WHERE content KEYWORD MATCH 'leave; policy\n"  # ';' inside an open quote
+        "carry-over' LIMIT 1; SHOW\n"  # statement ends; 'SHOW' continues
+        "COLLECTIONS;\n"
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    assert main([], inp=inp, out=out, err=err) == 0
+    assert err.getvalue() == ""
+    assert "chunk_id" in out.getvalue()
+    assert "| kb         | 4      |" in out.getvalue()
