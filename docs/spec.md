@@ -72,9 +72,15 @@ FROM <collection>
    ```
 3. **하이브리드 검색 (벡터 + BM25)**:
    ```sql
-   content HYBRID MATCH '<query>' [(vector_weight = <float>, bm25_weight = <float>)]
+   content HYBRID MATCH '<query>' [(vector_weight = <float>, bm25_weight = <float>, fusion = 'weighted' | 'rrf', rrf_k = <int>)]
    ```
-   * 기본 가중치: `vector_weight = 0.7`, `bm25_weight = 0.3`
+   * 기본 가중치: `vector_weight = 0.7`, `bm25_weight = 0.3` (0 이상, 합은 0보다 커야 함)
+   * `fusion` (기본값 `'weighted'`, 대소문자 무시): 두 점수를 합치는 방식.
+     * `'weighted'`: 후보 집합 안에서 벡터·BM25 점수를 각각 min-max 정규화한 뒤 가중 평균한다: `(vw * vec_norm + bw * bm25_norm) / (vw + bw)`.
+     * `'rrf'` (Reciprocal Rank Fusion): 점수 값 대신 순위를 쓴다. 후보 집합 안에서 벡터·BM25 각각 점수 내림차순 1-based 순위 `rank`를 매기고(동점은 후보 순서 유지), 점수가 0 이하인 쪽은 기여를 0으로 둔다. 결합 점수는 `(vw / (rrf_k + rank_vec) + bw / (rrf_k + rank_bm25)) / (vw + bw)`이며, 점수 분포나 스케일이 달라도 영향을 받지 않는다.
+   * `rrf_k` (기본값 `60`, `fusion = 'rrf'`에서만 허용): 양의 정수. 클수록 상위 순위 간 차이가 줄어든다.
+   * 두 방식 모두 순위·정규화는 메타데이터 필터를 적용한 후보 집합 기준이므로 prefilter와 postfilter는 같은 점수를 낸다. `fusion`과 `rrf_k`는 시맨틱 캐시 키에 포함된다.
+   * RRF 점수는 최대 `1 / (rrf_k + 1)`로 압축되어 1·2위의 상대 격차가 작으므로, 적응형 리랭킹(상대 격차 15% 이상이면 생략)이 가중합보다 드물게 리랭크를 생략한다.
 
 * **v0.1 제약**: 하나의 `SELECT` 문에는 RAG 검색 연산자를 최대 1개까지 사용할 수 있으며, 메타데이터 필터와 `AND`로 결합한다. (`OR` 결합은 플래너 단계에서 명확한 에러 반환)
 

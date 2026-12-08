@@ -63,6 +63,18 @@ def _full_scan_sql(plan: SelectPlan) -> tuple[str, list[object]]:
     return f'SELECT {cols} FROM "col_{plan.collection}"{where_sql}', params
 
 
+def _rrf_reference(values: list[float], k: int) -> list[float]:
+    """Written apart from the backend: rank = 1 + higher scores + earlier equal scores."""
+    out = []
+    for i, v in enumerate(values):
+        if v <= 0.0:
+            out.append(0.0)
+            continue
+        rank = 1 + sum(w > v for w in values) + sum(w == v for w in values[:i])
+        out.append(1.0 / (k + rank))
+    return out
+
+
 def _reference_query(
     backend: DuckDBBackend, plan: SelectPlan, emb: tuple[float, ...] | None
 ) -> list[SearchHit]:
@@ -86,6 +98,12 @@ def _reference_query(
         scores = vec
     elif search.kind == "keyword":
         scores = _bm25_scores(search.query, [h.content for h in hits])
+    elif plan.hybrid_fusion == "rrf":
+        assert plan.rrf_k is not None
+        vw, bw = plan.vector_weight or 0.0, plan.bm25_weight or 0.0
+        vr = _rrf_reference(vec, plan.rrf_k)
+        br = _rrf_reference(_bm25_scores(search.query, [h.content for h in hits]), plan.rrf_k)
+        scores = [(vw * v + bw * b) / (vw + bw) for v, b in zip(vr, br, strict=True)]
     else:
         bm = _normalize_scores(_bm25_scores(search.query, [h.content for h in hits]))
         vw = plan.vector_weight if plan.vector_weight is not None else 0.7
@@ -105,6 +123,10 @@ SEARCHES = [
     "content KEYWORD MATCH '{q}'",
     "content HYBRID MATCH '{q}' (vector_weight = 0.6, bm25_weight = 0.4)",
     "content HYBRID MATCH '{q}'",
+    "content HYBRID MATCH '{q}' (fusion = 'rrf')",
+    "content HYBRID MATCH '{q}' (vector_weight = 0.6, bm25_weight = 0.4, fusion = 'rrf', "
+    "rrf_k = 1)",
+    "content HYBRID MATCH '{q}' (vector_weight = 0, bm25_weight = 1, fusion = 'RRF', rrf_k = 3)",
 ]
 
 

@@ -257,6 +257,9 @@ LATE_QUERIES = [
     "SELECT * FROM c WHERE content KEYWORD MATCH '연차' LIMIT 1000",  # LIMIT > row count
     "SELECT * FROM c WHERE category = 'eng' AND content HYBRID MATCH '연차' LIMIT 1000",
     "SELECT * FROM c WHERE content KEYWORD MATCH '없는단어' LIMIT 3",  # every score 0.0
+    "SELECT * FROM c WHERE content HYBRID MATCH '재택 연차' (fusion = 'rrf') LIMIT 3",
+    "SELECT * FROM c WHERE category = 'eng' AND content HYBRID MATCH '연차' "
+    "(fusion = 'rrf', rrf_k = 1) LIMIT 1000",
 ]
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, TypeAlias
+from typing import Literal, TypeAlias, cast
 
 from ragsql.ast import (
     AskStatement,
@@ -26,6 +26,9 @@ DEFAULT_CHUNK_SIZE = 500
 DEFAULT_CHUNK_OVERLAP = 50
 DEFAULT_VECTOR_WEIGHT = 0.7
 DEFAULT_BM25_WEIGHT = 0.3
+DEFAULT_HYBRID_FUSION = "weighted"
+DEFAULT_RRF_K = 60
+HYBRID_FUSIONS = ("weighted", "rrf")
 ADAPTIVE_RERANK_MARGIN = 0.15
 
 
@@ -54,6 +57,8 @@ class SelectPlan:
     search: RagPredicate | None = None
     vector_weight: float | None = None  # hybrid search only
     bm25_weight: float | None = None  # hybrid search only
+    hybrid_fusion: Literal["weighted", "rrf"] | None = None  # hybrid search only
+    rrf_k: int | None = None  # hybrid search with fusion = 'rrf' only
     filter_mode: Literal["prefilter", "postfilter"] | None = None  # filter + search only
     candidate_limit: int | None = None  # first-stage candidates; None = unbounded
     rerank: RerankClause | None = None
@@ -146,7 +151,7 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
 
 def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
     metadata_filter, search = _split_where(stmt.where)
-    vector_weight, bm25_weight = _hybrid_weights(search)
+    vector_weight, bm25_weight, hybrid_fusion, rrf_k = _hybrid_options(search)
 
     if stmt.limit is not None and stmt.limit <= 0:
         raise PlanError(f"LIMIT must be > 0, got {stmt.limit}")
@@ -196,6 +201,8 @@ def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
         search=search,
         vector_weight=vector_weight,
         bm25_weight=bm25_weight,
+        hybrid_fusion=hybrid_fusion,
+        rrf_k=rrf_k,
         filter_mode=filter_mode,
         candidate_limit=candidate_limit,
         rerank=rerank,
@@ -269,11 +276,14 @@ def _count_rag(pred: Predicate) -> int:
     return 0
 
 
-def _hybrid_weights(search: RagPredicate | None) -> tuple[float | None, float | None]:
+def _hybrid_options(
+    search: RagPredicate | None,
+) -> tuple[float | None, float | None, Literal["weighted", "rrf"] | None, int | None]:
+    """(vector_weight, bm25_weight, fusion, rrf_k) for HYBRID MATCH; all None otherwise."""
     if search is None or search.kind != "hybrid":
-        return None, None
+        return None, None, None, None
     opts = search.options
-    unknown = set(opts) - {"vector_weight", "bm25_weight"}
+    unknown = set(opts) - {"vector_weight", "bm25_weight", "fusion", "rrf_k"}
     if unknown:
         raise PlanError(f"Unknown HYBRID MATCH option(s): {', '.join(sorted(unknown))}")
     defaults = {"vector_weight": DEFAULT_VECTOR_WEIGHT, "bm25_weight": DEFAULT_BM25_WEIGHT}
@@ -287,4 +297,17 @@ def _hybrid_weights(search: RagPredicate | None) -> tuple[float | None, float | 
         weights.append(float(value))
     if sum(weights) <= 0:
         raise PlanError("HYBRID MATCH weights must sum to > 0")
-    return weights[0], weights[1]
+
+    raw_fusion = opts.get("fusion", DEFAULT_HYBRID_FUSION)
+    fusion = raw_fusion.lower() if isinstance(raw_fusion, str) else None
+    if fusion not in HYBRID_FUSIONS:
+        raise PlanError(f"HYBRID MATCH fusion must be 'weighted' or 'rrf', got {raw_fusion!r}")
+    rrf_k: int | None = None
+    if fusion == "rrf":
+        raw_k = opts.get("rrf_k", DEFAULT_RRF_K)
+        if not isinstance(raw_k, int) or isinstance(raw_k, bool) or raw_k <= 0:
+            raise PlanError(f"HYBRID MATCH rrf_k must be a positive integer, got {raw_k!r}")
+        rrf_k = raw_k
+    elif "rrf_k" in opts:
+        raise PlanError("HYBRID MATCH rrf_k requires fusion = 'rrf'")
+    return weights[0], weights[1], cast(Literal["weighted", "rrf"], fusion), rrf_k

@@ -204,6 +204,38 @@ def _normalize_scores(values: Sequence[float]) -> list[float]:
     return [1.0 if v > 0 else 0.0 for v in values]
 
 
+def _rrf_contributions(values: Sequence[float], k: int) -> list[float]:
+    """1 / (k + rank) per candidate, rank 1-based by score descending; <= 0 contributes 0.
+
+    sorted() is stable under reverse=True, so tied scores keep candidate (scan) order,
+    the same tie rule as the final top-k selection.
+    """
+    out = [0.0] * len(values)
+    for rank, i in enumerate(sorted(range(len(values)), key=values.__getitem__, reverse=True), 1):
+        if values[i] > 0.0:
+            out[i] = 1.0 / (k + rank)
+    return out
+
+
+def _hybrid_scores(plan: SelectPlan, vec: Sequence[float], bm25: Sequence[float]) -> list[float]:
+    """Fuse per-candidate vector and BM25 scores, both in candidate order.
+
+    weighted (default): weighted mean of min-max normalized scores.
+    rrf: weighted mean of reciprocal-rank contributions 1 / (rrf_k + rank).
+    """
+    vw = plan.vector_weight if plan.vector_weight is not None else 0.7
+    bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
+    if plan.hybrid_fusion == "rrf":
+        k = plan.rrf_k if plan.rrf_k is not None else 60
+        vr = _rrf_contributions(vec, k)
+        br = _rrf_contributions(bm25, k)
+        return [(vw * v + bw * b) / (vw + bw) for v, b in zip(vr, br, strict=True)]
+    return [
+        (vw * vn + bw * bn) / (vw + bw)
+        for vn, bn in zip(_normalize_scores(vec), _normalize_scores(bm25), strict=True)
+    ]
+
+
 def _type_class(value: Any) -> str | None:
     if isinstance(value, bool):
         return "bool"
@@ -676,8 +708,8 @@ class DuckDBBackend:
             return self._query_late(plan, rows)
 
         vec = [_finite(r[5]) for r in rows] if has_vec else [0.0] * len(rows)
-        # Postfilter runs *before* scoring, so BM25 IDF/avgdl and hybrid min-max
-        # normalization see exactly the rows prefilter would. The in-memory predicate
+        # Postfilter runs *before* scoring, so BM25 IDF/avgdl and hybrid fusion (min-max
+        # normalization or RRF ranks) see exactly the rows prefilter would. The in-memory predicate
         # needs real hits, so only this path materializes every fetched row.
         filtered_hits: list[SearchHit] | None = None
         if plan.metadata_filter is not None and plan.filter_mode == "postfilter":
@@ -723,13 +755,7 @@ class DuckDBBackend:
         elif search.kind == "keyword":
             scores = bm25()
         elif search.kind == "hybrid":
-            bm25_norm = _normalize_scores(bm25())
-            vw = plan.vector_weight if plan.vector_weight is not None else 0.7
-            bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
-            scores = [
-                (vw * vn + bw * bn) / (vw + bw)
-                for vn, bn in zip(_normalize_scores(vec), bm25_norm, strict=True)
-            ]
+            scores = _hybrid_scores(plan, vec, bm25())
         else:
             raise ValueError(f"Unsupported search kind: {search.kind}")
 
@@ -761,7 +787,7 @@ class DuckDBBackend:
         """Score the stage-1 rows, pick the top k, then fetch only those rows in full.
 
         Stage-1 rows are (chunk_id, [vec_score,] bm25_len) in table-scan order, so scores,
-        BM25 statistics, hybrid normalization and tie order are exactly the full-scan ones.
+        BM25 statistics, hybrid fusion and tie order are exactly the full-scan ones.
         The Python-BM25 fallback has to read every candidate's content anyway, so it reads
         the full rows once and skips stage 2: two statements in total, not three.
         """
@@ -795,13 +821,7 @@ class DuckDBBackend:
         if search.kind == "keyword":
             scores = bm25
         else:
-            vec = [_finite(r[1]) for r in rows]
-            vw = plan.vector_weight if plan.vector_weight is not None else 0.7
-            bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
-            scores = [
-                (vw * vn + bw * bn) / (vw + bw)
-                for vn, bn in zip(_normalize_scores(vec), _normalize_scores(bm25), strict=True)
-            ]
+            scores = _hybrid_scores(plan, [_finite(r[1]) for r in rows], bm25)
 
         k = plan.candidate_limit
         if k >= len(rows):

@@ -28,6 +28,7 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
     content SIMILAR TO '<text>'       vector search
     content KEYWORD MATCH '<text>'    BM25 keyword search
     content HYBRID MATCH '<text>' [(vector_weight = 0.7, bm25_weight = 0.3)]
+        options also: fusion = 'weighted' (min-max, default) | 'rrf', rrf_k = 60 (rrf only)
   Filters on metadata keys: =, !=, <, <=, >, >=, IN (...), AND, OR, parentheses.
   RERANK requires a search predicate, and LIMIT (if given) must be >= TOP.
 - ASK '<question>' WITH CONTEXT (<SELECT ...>) [WITH CITATIONS]

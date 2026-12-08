@@ -95,6 +95,7 @@ def test_json_schema(run: dict[str, Any]) -> None:
         "Vector (SIMILAR TO)",
         "BM25 (KEYWORD MATCH)",
         "Hybrid (0.6/0.4)",
+        "Hybrid RRF (0.6/0.4, k=60)",
         "Hybrid + Rerank (TOP 5)",
     ]
     for summary in run["experiment1"].values():
