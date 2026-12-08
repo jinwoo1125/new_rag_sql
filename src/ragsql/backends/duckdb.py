@@ -285,25 +285,52 @@ def _matches_predicate_in_memory(pred: Predicate, hit: SearchHit) -> bool:
     raise ValueError(f"Unsupported filter predicate: {type(pred).__name__}")
 
 
+def _pushes_down_topk(plan: SelectPlan) -> bool:
+    """SIMILAR TO with a LIMIT and no postfilter: DuckDB orders and limits the rows itself.
+
+    A postfilter has to see every row before the limit, so it keeps the Python path.
+    """
+    return (
+        plan.search is not None
+        and plan.search.kind == "similar"
+        and plan.candidate_limit is not None
+        and plan.filter_mode != "postfilter"
+    )
+
+
 def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[str, list[Any]]:
     """The candidate SQL statement both query() runs and explain_sql() shows.
 
-    Returns the SQL and its WHERE params; a vector search's query embedding is bound
-    first. LIMIT is applied in Python after scoring/ordering, so it is never in the SQL.
+    Returns the SQL and its params after the query embedding, which query() binds first
+    for a vector search. Usually LIMIT is applied in Python after scoring and ordering, so
+    it is not in the SQL. The exception is a SIMILAR TO that `_pushes_down_topk`: there
+    DuckDB returns the top `candidate_limit` rows by cosine score, with ties in table-scan
+    (`rowid`) order and NULL/NaN scores (zero vectors) as 0.0, which is exactly what the
+    Python path computes, and the limit is the last param.
     With a BM25 index, keyword/hybrid search also reads each row's token count, and
     query() runs one more statement to look up the query terms' postings.
     """
-    cols = "chunk_id, doc_id, source, content, metadata"
-    if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
-        cols += ", list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score"
-    if bm25_indexed and plan.search is not None and plan.search.kind in ("keyword", "hybrid"):
-        cols += ", bm25_len"
+    table = f'"{_table_name(plan.collection)}"'
     where_sql = ""
     params: list[Any] = []
     if plan.metadata_filter is not None and plan.filter_mode != "postfilter":
         clause, params = _compile_predicate(plan.metadata_filter)
         where_sql = f" WHERE {clause}"
-    return f'SELECT {cols} FROM "{_table_name(plan.collection)}"{where_sql}', params
+    if _pushes_down_topk(plan):
+        sql = (
+            "SELECT chunk_id, doc_id, source, content, metadata, "
+            "COALESCE(CASE WHEN isnan(_vec) THEN 0.0 ELSE _vec END, 0.0) AS vec_score "
+            "FROM (SELECT rowid AS _rid, chunk_id, doc_id, source, content, metadata, "
+            f"list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS _vec FROM {table}"
+            f"{where_sql}) ORDER BY vec_score DESC, _rid ASC LIMIT ?"
+        )
+        return sql, [*params, plan.candidate_limit]
+    cols = "chunk_id, doc_id, source, content, metadata"
+    if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
+        cols += ", list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score"
+    if bm25_indexed and plan.search is not None and plan.search.kind in ("keyword", "hybrid"):
+        cols += ", bm25_len"
+    return f"SELECT {cols} FROM {table}{where_sql}", params
 
 
 def _finite(value: Any) -> float:
@@ -616,6 +643,10 @@ class DuckDBBackend:
             if plan.candidate_limit is not None:
                 hits = hits[: plan.candidate_limit]
             return hits
+
+        if _pushes_down_topk(plan):
+            # Already the top `candidate_limit` rows, score-descending, NaN/NULL as 0.0.
+            return [self._row_to_hit(r, score=float(r[5])) for r in rows]
 
         vec = [_finite(r[5]) for r in rows] if has_vec else [0.0] * len(rows)
         # Postfilter runs *before* scoring, so BM25 IDF/avgdl and hybrid min-max
