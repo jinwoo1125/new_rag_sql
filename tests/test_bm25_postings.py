@@ -244,3 +244,165 @@ def test_rows_written_by_older_ragsql_fall_back_and_heal() -> None:
     assert nulls.fetchone() == (0,)
     assert any(p[0] == "o0" for p in _postings(backend))
     _assert_same(backend)
+
+
+# --- late materialization (keyword/hybrid with LIMIT, postings, no postfilter) ------------
+
+LATE_QUERIES = [
+    "SELECT * FROM c WHERE content KEYWORD MATCH '연차 이월' LIMIT 2",
+    "SELECT * FROM c WHERE category = 'hr' AND content KEYWORD MATCH '연차는' LIMIT 1",
+    "SELECT * FROM c WHERE content HYBRID MATCH '재택 연차' LIMIT 3",
+    "SELECT * FROM c WHERE content HYBRID MATCH '연차' (vector_weight = 0.5, bm25_weight = 0.5) "
+    "LIMIT 2",
+    "SELECT * FROM c WHERE content KEYWORD MATCH '연차' LIMIT 1000",  # LIMIT > row count
+    "SELECT * FROM c WHERE category = 'eng' AND content HYBRID MATCH '연차' LIMIT 1000",
+    "SELECT * FROM c WHERE content KEYWORD MATCH '없는단어' LIMIT 3",  # every score 0.0
+]
+
+
+def _python_path(backend: DuckDBBackend, sql: str) -> list[SearchHit]:
+    """The same query on the re-tokenizing full-scan path (no postings, so no late path)."""
+    version = duckdb_backend._BM25_INDEX_VERSION
+    backend._conn.execute('UPDATE "_ragsql_collections" SET bm25_version = NULL')
+    try:
+        assert not duckdb_backend._late_materializes(_plan(sql), backend._uses_postings(_plan(sql)))
+        return _run(backend, sql)
+    finally:
+        backend._conn.execute('UPDATE "_ragsql_collections" SET bm25_version = ?', [version])
+
+
+class _SqlLog:
+    def __init__(self, backend: DuckDBBackend) -> None:
+        self.statements: list[str] = []
+        self._conn = backend._conn
+        backend._conn = self  # type: ignore[assignment]
+
+    def execute(self, sql: str, *args: object) -> object:
+        self.statements.append(" ".join(sql.split()))
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+@pytest.mark.parametrize("sql", LATE_QUERIES)
+def test_late_materialization_matches_full_scan(sql: str) -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    plan = _plan(sql)
+    assert duckdb_backend._late_materializes(plan, backend._uses_postings(plan))
+    log = _SqlLog(backend)
+    got = _run(backend, sql)
+    backend._conn = log._conn  # type: ignore[assignment]
+    assert got == _python_path(backend, sql)
+    # Stage 1 reads no content/metadata; stage 2 fetches exactly the returned chunks.
+    stage1 = next(s for s in log.statements if s.startswith("SELECT chunk_id") and "bm25_len" in s)
+    selected = stage1.split(" FROM ")[0]  # the WHERE clause may filter on metadata
+    assert "content" not in selected and "metadata" not in selected
+    assert stage1 == " ".join(backend.explain_sql(plan).split())
+    stage2 = [s for s in log.statements if s.startswith("SELECT chunk_id, doc_id, source")]
+    assert len(stage2) == 1
+
+
+@pytest.mark.parametrize("sql", LATE_QUERIES)
+def test_late_small_candidate_fallback_matches_full_scan(
+    monkeypatch: pytest.MonkeyPatch, sql: str
+) -> None:
+    monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", 200)  # the default
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    calls: list[int] = []
+    real = duckdb_backend._bm25_scores_from_postings
+    monkeypatch.setattr(
+        duckdb_backend,
+        "_bm25_scores_from_postings",
+        lambda *a, **k: calls.append(1) or real(*a, **k),
+    )
+    got = _run(backend, sql)
+    assert calls == []  # < 200 candidates: re-tokenized from the fetched content
+    assert got == _python_path(backend, sql)
+
+
+@pytest.mark.parametrize("sql", LATE_QUERIES)
+def test_late_path_with_rows_from_older_ragsql(sql: str) -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    old = _chunk("o0", "o", "연차 이월 재택 예전 버전이 쓴 행", "eng")
+    backend._conn.execute(  # pre-#28 INSERT: NULL bm25_len, no postings
+        'INSERT INTO "col_c" (chunk_id, doc_id, source, content, embedding, metadata) '
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            old.chunk_id,
+            old.doc_id,
+            old.source,
+            old.content,
+            list(old.embedding),
+            '{"category": "eng"}',
+        ],
+    )
+    assert backend._bm25_indexed("c")
+    assert _run(backend, sql) == _python_path(backend, sql)
+
+
+def test_late_limit_larger_than_collection_returns_every_row() -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    hits = _run(backend, "SELECT * FROM c WHERE content KEYWORD MATCH '연차' LIMIT 1000")
+    assert sorted(h.chunk_id for h in hits) == sorted(c.chunk_id for c in _docs())
+    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 4, 100])
+def test_late_hybrid_ties_keep_scan_order(limit: int) -> None:
+    backend = DuckDBBackend()
+    same = "연차 이월 안내"
+    docs = [_chunk(cid, cid, same) for cid in ("t3", "t1", "t2")]
+    docs += [_chunk("x", "x", "재택근무 신청"), _chunk("y", "y", "연차")]
+    backend.upsert_chunks("c", docs)
+    backend.upsert_chunks("c", [docs[1]])  # re-ingest t1: it now scans after t2
+    sql = f"SELECT * FROM c WHERE content HYBRID MATCH '{same}' LIMIT {limit}"
+    hits = _run(backend, sql)
+    assert hits == _python_path(backend, sql)
+    ties = [h.chunk_id for h in hits if h.chunk_id.startswith("t")]
+    assert ties == ["t3", "t2", "t1"][: len(ties)]
+    assert len({h.score for h in hits if h.chunk_id.startswith("t")}) <= 1
+
+
+def test_late_materialization_conditions() -> None:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+
+    def late(sql: str, optimize: bool = True) -> bool:
+        plan = _plan(sql, optimize)
+        return duckdb_backend._late_materializes(plan, backend._uses_postings(plan))
+
+    assert late("SELECT * FROM c WHERE content KEYWORD MATCH '연차' LIMIT 2")
+    assert late("SELECT * FROM c WHERE content HYBRID MATCH '연차' LIMIT 2")
+    assert late("SELECT * FROM c WHERE category = 'hr' AND content KEYWORD MATCH '연차' LIMIT 2")
+    assert not late("SELECT * FROM c WHERE content KEYWORD MATCH '연차'")  # no limit
+    assert not late(  # postfilter
+        "SELECT * FROM c WHERE category = 'hr' AND content KEYWORD MATCH '연차' LIMIT 2", False
+    )
+    assert not late("SELECT * FROM c WHERE content SIMILAR TO '연차' LIMIT 2")
+    backend._conn.execute('UPDATE "_ragsql_collections" SET bm25_version = NULL')
+    assert not late("SELECT * FROM c WHERE content KEYWORD MATCH '연차' LIMIT 2")  # no postings
+
+
+@pytest.mark.parametrize("min_candidates", [0, 200])  # postings path / re-tokenizing fallback
+def test_late_scores_are_mapped_by_chunk_id_not_fetch_order(
+    monkeypatch: pytest.MonkeyPatch, min_candidates: int
+) -> None:
+    """Stage 1 rows in an order DuckDB would never return still get their own scores."""
+    monkeypatch.setattr(duckdb_backend, "_BM25_POSTINGS_MIN_CANDIDATES", min_candidates)
+    backend = DuckDBBackend()
+    backend.upsert_chunks("c", _docs())
+    sql = "SELECT * FROM c WHERE content KEYWORD MATCH '연차 이월' LIMIT 1000"
+    plan = _plan(sql)
+    stage1, params = duckdb_backend._build_select_sql(plan, bm25_indexed=True)
+    rows = backend._conn.execute(stage1, params).fetchall()
+    hits = backend._query_late(plan, list(reversed(rows)))
+    expected = {h.chunk_id: h.score for h in _python_path(backend, sql)}
+    assert {h.chunk_id: h.score for h in hits} == expected
+    assert all(
+        h.content == next(c.content for c in _docs() if c.chunk_id == h.chunk_id) for h in hits
+    )

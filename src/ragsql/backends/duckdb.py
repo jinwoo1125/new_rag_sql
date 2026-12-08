@@ -298,6 +298,22 @@ def _pushes_down_topk(plan: SelectPlan) -> bool:
     )
 
 
+def _late_materializes(plan: SelectPlan, use_postings: bool) -> bool:
+    """KEYWORD/HYBRID with a LIMIT, BM25 postings and no postfilter: score a lean scan first.
+
+    Stage 1 reads only what scoring needs (chunk_id, the cosine score for hybrid, the BM25
+    token count); stage 2 fetches content and metadata for the top `candidate_limit` rows
+    only. A postfilter needs every row's fields before scoring, so it keeps the full scan.
+    """
+    return (
+        plan.search is not None
+        and plan.search.kind in ("keyword", "hybrid")
+        and plan.filter_mode != "postfilter"
+        and plan.candidate_limit is not None
+        and use_postings
+    )
+
+
 def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[str, list[Any]]:
     """The candidate SQL statement both query() runs and explain_sql() shows.
 
@@ -308,7 +324,8 @@ def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[
     (`rowid`) order and NULL/NaN scores (zero vectors) as 0.0, which is exactly what the
     Python path computes, and the limit is the last param.
     With a BM25 index, keyword/hybrid search also reads each row's token count, and
-    query() runs one more statement to look up the query terms' postings.
+    query() runs one more statement to look up the query terms' postings. When that search
+    `_late_materializes`, this is only its stage-1 scoring scan (no content or metadata).
     """
     table = f'"{_table_name(plan.collection)}"'
     where_sql = ""
@@ -325,6 +342,12 @@ def _build_select_sql(plan: SelectPlan, *, bm25_indexed: bool = False) -> tuple[
             f"{where_sql}) ORDER BY vec_score DESC, _rid ASC LIMIT ?"
         )
         return sql, [*params, plan.candidate_limit]
+    if _late_materializes(plan, bm25_indexed):
+        assert plan.search is not None
+        cols = "chunk_id"
+        if plan.search.kind == "hybrid":
+            cols += ", list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score"
+        return f"SELECT {cols}, bm25_len FROM {table}{where_sql}", params
     cols = "chunk_id, doc_id, source, content, metadata"
     if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
         cols += ", list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score"
@@ -647,6 +670,8 @@ class DuckDBBackend:
         if _pushes_down_topk(plan):
             # Already the top `candidate_limit` rows, score-descending, NaN/NULL as 0.0.
             return [self._row_to_hit(r, score=float(r[5])) for r in rows]
+        if _late_materializes(plan, use_postings):
+            return self._query_late(plan, rows)
 
         vec = [_finite(r[5]) for r in rows] if has_vec else [0.0] * len(rows)
         # Postfilter runs *before* scoring, so BM25 IDF/avgdl and hybrid min-max
@@ -716,6 +741,73 @@ class DuckDBBackend:
         if filtered_hits is not None:
             return [replace(filtered_hits[i], score=scores[i]) for i in order]
         return [self._row_to_hit(rows[i], score=scores[i]) for i in order]
+
+    def _fetch_by_chunk_ids(
+        self, collection: str, columns: str, chunk_ids: Sequence[str]
+    ) -> dict[str, tuple[Any, ...]]:
+        """Rows keyed by chunk_id (column 0); the caller restores its own order."""
+        if not chunk_ids:
+            return {}
+        rows = self._conn.execute(
+            f'SELECT {columns} FROM "{_table_name(collection)}" '
+            "WHERE chunk_id IN (SELECT unnest(?::VARCHAR[]))",
+            [list(chunk_ids)],
+        ).fetchall()
+        return {str(r[0]): r for r in rows}
+
+    def _query_late(self, plan: SelectPlan, rows: list[tuple[Any, ...]]) -> list[SearchHit]:
+        """Score the stage-1 rows, pick the top k, then fetch only those rows in full.
+
+        Stage-1 rows are (chunk_id, [vec_score,] bm25_len) in table-scan order, so scores,
+        BM25 statistics, hybrid normalization and tie order are exactly the full-scan ones.
+        """
+        search = plan.search
+        assert search is not None and plan.candidate_limit is not None
+        chunk_ids = [str(r[0]) for r in rows]
+        lengths = [r[-1] for r in rows]
+
+        if len(rows) < _BM25_POSTINGS_MIN_CANDIDATES or None in lengths:
+            # Few candidates (re-tokenizing is cheaper) or rows written by an older ragsql
+            # without a token count: fetch the candidates' content, in candidate order.
+            content = self._fetch_by_chunk_ids(plan.collection, "chunk_id, content", chunk_ids)
+            bm25 = _bm25_scores(search.query, [str(content[cid][1]) for cid in chunk_ids])
+        else:
+
+            def fetch_postings(terms: list[str]) -> list[tuple[str, str, int]]:
+                sql = (
+                    f'SELECT chunk_id, term, tf FROM "{_postings_table(plan.collection)}" '
+                    "WHERE term IN (SELECT unnest(?::VARCHAR[]))"
+                )
+                params: list[Any] = [terms]
+                if plan.metadata_filter is not None:
+                    sql += " AND chunk_id IN (SELECT unnest(?::VARCHAR[]))"
+                    params.append(chunk_ids)
+                return self._conn.execute(sql, params).fetchall()
+
+            bm25 = _bm25_scores_from_postings(search.query, chunk_ids, lengths, fetch_postings)
+
+        if search.kind == "keyword":
+            scores = bm25
+        else:
+            vec = [_finite(r[1]) for r in rows]
+            vw = plan.vector_weight if plan.vector_weight is not None else 0.7
+            bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
+            scores = [
+                (vw * vn + bw * bn) / (vw + bw)
+                for vn, bn in zip(_normalize_scores(vec), _normalize_scores(bm25), strict=True)
+            ]
+
+        k = plan.candidate_limit
+        if k >= len(rows):
+            order = sorted(range(len(rows)), key=scores.__getitem__, reverse=True)
+        else:
+            order = heapq.nlargest(k, range(len(rows)), key=scores.__getitem__)
+        winners = self._fetch_by_chunk_ids(
+            plan.collection,
+            "chunk_id, doc_id, source, content, metadata",
+            [chunk_ids[i] for i in order],
+        )
+        return [self._row_to_hit(winners[chunk_ids[i]], score=scores[i]) for i in order]
 
     def _row_to_hit(self, row: tuple[Any, ...], score: float) -> SearchHit:
         raw_meta = row[4]
