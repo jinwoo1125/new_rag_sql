@@ -50,7 +50,7 @@ class QueryResult:
     columns: tuple[str, ...]
     rows: tuple[dict[str, Any], ...]
     cache_hit: bool = False
-    rerank_skipped: bool = False
+    rerank_skipped: bool = False  # the optimizer's adaptive rerank skipped the reranker
 
 
 @dataclass(frozen=True)
@@ -498,7 +498,9 @@ class Engine:
                         output_count=len(sliced),
                     )
                 )
-            return sliced, True
+            # Nothing to rerank, but not an *adaptive* skip: rerank_skipped is reserved for
+            # the optimizer's adaptive_rerank rule (shown and counted as such).
+            return sliced, False
 
         if plan.adaptive_rerank and plan.adaptive_rerank_margin is not None:
             # hits arrive sorted by retrieval score (ORDER BY runs after rerank). The gap is
