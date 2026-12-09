@@ -67,6 +67,8 @@ class SelectPlan:
     order_by: OrderBy | None = None
     use_semantic_cache: bool = False
     applied_rules: tuple[str, ...] = ()
+    # EXPAND WINDOW n: merge each final hit with its n neighbouring chunks in its document.
+    expand_window: int | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,9 @@ def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
             f"LIMIT ({stmt.limit}) must be >= RERANK TOP ({rerank.top_k}): "
             "reranking cannot return more candidates than were retrieved"
         )
+    expand_window = stmt.expand_window
+    if expand_window is not None and (type(expand_window) is not int or expand_window < 1):
+        raise PlanError(f"EXPAND WINDOW must be a positive integer, got {expand_window!r}")
 
     rules: list[str] = []
 
@@ -211,6 +216,7 @@ def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
         order_by=stmt.order_by,
         use_semantic_cache=use_semantic_cache,
         applied_rules=tuple(rules),
+        expand_window=expand_window,
     )
 
 

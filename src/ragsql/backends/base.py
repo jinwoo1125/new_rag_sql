@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from ragsql.ast import ColumnExpr, ScalarValue, ScoreExpr
@@ -18,6 +18,9 @@ class ChunkRecord:
     content: str
     embedding: tuple[float, ...]
     metadata: dict[str, ScalarValue] = field(default_factory=dict)
+    # Position of the chunk in its document. None (e.g. a direct upsert_chunks call) falls
+    # back to insertion (rowid) order for EXPAND WINDOW.
+    chunk_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,56 @@ def order_hits(plan: SelectPlan, hits: list[SearchHit]) -> list[SearchHit]:
     return sorted(present, key=key, reverse=reverse) + missing
 
 
+# One chunk near a seed hit: (doc_id, position in the document, chunk_id, content).
+WindowChunk = tuple[str, int, str, str]
+
+
+def merge_windows(
+    hits: Sequence[SearchHit], window: int, chunks: Sequence[WindowChunk]
+) -> list[SearchHit]:
+    """EXPAND WINDOW: merge each hit with the chunks within `window` positions of it.
+
+    `hits` are the final seeds in rank order; `chunks` must hold every chunk within `window`
+    of a seed in its document (positions are 0-based, dense, in document order). Per
+    document, the seeds' windows [pos - window, pos + window] (clamped to the document) that
+    overlap or touch merge into one span. A span becomes one hit: the best-ranked seed in it,
+    keeping that seed's rank position, chunk_id, doc_id, source, score and metadata, with the
+    span's contents joined by a blank line in document order. Other seeds in the span are
+    dropped. A seed missing from `chunks` is returned unchanged.
+    """
+    located = {chunk_id: (doc_id, pos) for doc_id, pos, chunk_id, _ in chunks}
+    text = {(doc_id, pos): content for doc_id, pos, _, content in chunks}
+    by_doc: dict[str, list[tuple[int, int]]] = {}  # doc_id -> [(seed position, rank)]
+    for rank, hit in enumerate(hits):
+        if hit.chunk_id in located:
+            doc_id, pos = located[hit.chunk_id]
+            by_doc.setdefault(doc_id, []).append((pos, rank))
+
+    merged: dict[int, str] = {}  # representative rank -> span content
+    for doc_id, seeds in by_doc.items():
+        seeds.sort()
+        spans: list[tuple[int, int, int]] = []  # (start, end, best rank)
+        for pos, rank in seeds:
+            start, end = max(0, pos - window), pos + window
+            if spans and start <= spans[-1][1] + 1:
+                s0, e0, r0 = spans[-1]
+                spans[-1] = (s0, max(e0, end), min(r0, rank))
+            else:
+                spans.append((start, end, rank))
+        for start, end, rank in spans:
+            merged[rank] = "\n\n".join(
+                text[(doc_id, p)] for p in range(start, end + 1) if (doc_id, p) in text
+            )
+
+    out: list[SearchHit] = []
+    for rank, hit in enumerate(hits):
+        if hit.chunk_id not in located:
+            out.append(hit)
+        elif rank in merged:
+            out.append(replace(hit, content=merged[rank]))
+    return out
+
+
 @dataclass(frozen=True)
 class CollectionInfo:
     name: str
@@ -104,5 +157,11 @@ class StorageBackend(Protocol):
     ) -> list[SearchHit]: ...
 
     def explain_sql(self, plan: SelectPlan) -> str: ...
+
+    def expand_window(
+        self, collection: str, hits: Sequence[SearchHit], window: int
+    ) -> list[SearchHit]:
+        """EXPAND WINDOW: see `merge_windows`. Only called with a window and some hits."""
+        ...
 
     def close(self) -> None: ...

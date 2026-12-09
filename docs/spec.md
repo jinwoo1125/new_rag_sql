@@ -56,7 +56,8 @@ FROM <collection>
 [WHERE <predicate>]
 [ORDER BY <expr> [ASC | DESC]]
 [LIMIT <int>]
-[RERANK [BY '<model>'] TOP <int>];
+[RERANK [BY '<model>'] TOP <int>]
+[EXPAND WINDOW <int>];
 ```
 
 #### `WHERE` 절에서 지원하는 검색 연산자
@@ -85,9 +86,26 @@ FROM <collection>
 * **v0.1 제약**: 하나의 `SELECT` 문에는 RAG 검색 연산자를 최대 1개까지 사용할 수 있으며, 메타데이터 필터와 `AND`로 결합한다. (`OR` 결합은 플래너 단계에서 명확한 에러 반환)
 
 #### 실행 순서
-`WHERE (메타데이터 필터 + 검색)` → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(TOP * 4, 20)`) → `RERANK ... TOP K` → `ORDER BY` → `SELECT`
+`WHERE (메타데이터 필터 + 검색)` → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(TOP * 4, 20)`) → `RERANK ... TOP K` → `EXPAND WINDOW` → `ORDER BY` → `SELECT`
 
 * 검색 술어(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`)가 없는 단순 메타데이터/스캔 `SELECT`는 정렬할 점수가 없으므로, 표준 SQL과 동일하게 `ORDER BY`를 적용한 뒤 `LIMIT`을 적용한다.
+
+#### `EXPAND WINDOW <n>` — 인접 청크 확장 · 병합
+`LIMIT`과 `RERANK TOP`이 끝난 최종 결과(시드)마다 같은 `doc_id` 안에서 앞뒤 `n`개 청크까지 본문을 넓힌다. 답이 여러 청크에 걸친 문서를 `ASK`의 컨텍스트로 넘길 때 유용하다.
+
+* `n`은 1 이상의 정수다. `0`, 음수, 실수, 불리언, 문자열은 플래너 에러다.
+* 청크 위치: 문서 안에서 `INGEST`가 기록한 청크 순서(`chunk_index`)를 따른다. 순서 정보가 없는 청크(이 기능 이전에 적재한 `.duckdb` 파일, 백엔드 `upsert_chunks()` 직접 호출)는 적재(삽입) 순서로 대신한다.
+* 구간: 시드 위치가 `i`이면 `[max(0, i - n), i + n]`이며 문서 끝을 넘지 않는다.
+* 병합: 같은 문서에서 구간이 겹치거나 맞닿으면 하나의 연속 구간으로 합친다. 합친 구간은 결과 1행이 되며, 구간 안에서 가장 순위가 높은 시드의 위치와 `chunk_id`·`doc_id`·`source`·`SCORE()`·`metadata`를 유지하고 `content`만 구간 청크들을 문서 순서대로 빈 줄(`"\n\n"`)로 이어 붙인 것으로 바뀐다. 나머지 시드 행은 사라지므로 결과 행 수가 줄 수 있다. 다른 문서의 구간끼리는 합치지 않는다.
+* 청킹 overlap(기본 50자)이 있으면 이어 붙인 본문에 겹치는 텍스트가 반복된다.
+* 이웃 청크는 모든 시드에 대해 백엔드 SQL 1회로 가져온다. 결과가 비어 있으면 조회하지 않는다.
+* `ORDER BY`는 병합된 결과에 적용된다. `EXPAND WINDOW`는 시맨틱 캐시 키에 포함되고, `EXPLAIN`에는 지정했을 때만 `ExpandWindow(window=n)` 단계가 나타난다.
+
+```sql
+SELECT chunk_id, content FROM docs
+WHERE content HYBRID MATCH '신규 입사자 온보딩 일정'
+LIMIT 5 RERANK TOP 3 EXPAND WINDOW 1;
+```
 
 ### 3.3 `ASK` — 컨텍스트 기반 LLM 답변 생성
 `SELECT` 서브쿼리로 검색된 청크를 컨텍스트로 삼아 LLM 답변을 생성한다.
@@ -219,6 +237,7 @@ select_stmt: "SELECT" projection_list
              order_clause?
              limit_clause?
              rerank_clause?
+             expand_clause?
 
 projection_list: "*" | projection ("," projection)*
 projection: (IDENT | score_func) ("AS" IDENT)?
@@ -243,6 +262,7 @@ comp_op: "=" | "!=" | "<" | "<=" | ">" | ">="
 order_clause: "ORDER" "BY" (IDENT | score_func) ("ASC" | "DESC")?
 limit_clause: "LIMIT" INT
 rerank_clause: "RERANK" ("BY" STRING)? "TOP" INT
+expand_clause: "EXPAND" "WINDOW" literal   -- 1 이상의 정수만 플래너가 허용
 
 ask_stmt: "ASK" STRING
           "WITH" "CONTEXT" "(" select_stmt ")"

@@ -95,6 +95,7 @@ class SelectStatement:
     order_by: OrderBy | None = None
     limit: int | None = None
     rerank: RerankClause | None = None
+    expand_window: ScalarValue | None = None  # validated by the planner
 
 
 @dataclass(frozen=True)

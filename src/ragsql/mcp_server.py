@@ -22,7 +22,7 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
   Formats: .md/.txt (and any UTF-8 text), .html, .jsonl (one record = "text"/"content" field),
   .pdf (needs the 'pdf' extra), and source code (chunked by top-level definitions).
 - SELECT <columns | *> FROM <collection> [WHERE <filters> AND <search>] [ORDER BY <col> [DESC]]
-  [LIMIT n] [RERANK TOP k]
+  [LIMIT n] [RERANK TOP k] [EXPAND WINDOW w]
   Columns: chunk_id, doc_id, source, content, SCORE() [AS alias], or any metadata key.
   Search predicate (at most one, AND-combined with filters):
     content SIMILAR TO '<text>'       vector search
@@ -31,6 +31,9 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
         options also: fusion = 'weighted' (min-max, default) | 'rrf', rrf_k = 60 (rrf only)
   Filters on metadata keys: =, !=, <, <=, >, >=, IN (...), AND, OR, parentheses.
   RERANK requires a search predicate, and LIMIT (if given) must be >= TOP.
+  EXPAND WINDOW w (w >= 1) widens each final hit to the w chunks before and after it in
+  its document; overlapping or adjacent spans merge into one row that keeps the best-ranked
+  hit's chunk_id/score and joins the span's content in document order.
 - ASK '<question>' WITH CONTEXT (<SELECT ...>) [WITH CITATIONS]
 - EXPLAIN [ANALYZE] <statement>   show the optimized plan and per-step timings
 - SHOW COLLECTIONS

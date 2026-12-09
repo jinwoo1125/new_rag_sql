@@ -20,7 +20,14 @@ from ragsql.ast import (
     InPredicate,
     Predicate,
 )
-from ragsql.backends.base import ChunkRecord, CollectionInfo, SearchHit, hit_field, order_hits
+from ragsql.backends.base import (
+    ChunkRecord,
+    CollectionInfo,
+    SearchHit,
+    hit_field,
+    merge_windows,
+    order_hits,
+)
 from ragsql.planner import SelectPlan
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -415,6 +422,14 @@ class DuckDBBackend:
         self._conn.execute(
             f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS bm25_version INTEGER'
         )
+        # Collection tables written before EXPAND WINDOW lack chunk_index. Migrate them here,
+        # not on the next upsert, so an older file can be queried right away; their NULL
+        # chunk_index falls back to rowid order.
+        for (name,) in self._conn.execute(f'SELECT name FROM "{_REGISTRY_TABLE}"').fetchall():
+            self._conn.execute(
+                f'ALTER TABLE IF EXISTS "{_table_name(name)}" '
+                "ADD COLUMN IF NOT EXISTS chunk_index INTEGER"
+            )
 
     def _ensure_collection(
         self,
@@ -450,12 +465,14 @@ class DuckDBBackend:
                 content VARCHAR NOT NULL,
                 embedding DOUBLE[] NOT NULL,
                 metadata JSON NOT NULL,
-                bm25_len INTEGER
+                bm25_len INTEGER,
+                chunk_index INTEGER
             )
             """
         )
-        # Tables created before BM25 postings existed lack the token-count column.
+        # Tables created before BM25 postings / EXPAND WINDOW lack these columns.
         self._conn.execute(f'ALTER TABLE "{tbl}" ADD COLUMN IF NOT EXISTS bm25_len INTEGER')
+        self._conn.execute(f'ALTER TABLE "{tbl}" ADD COLUMN IF NOT EXISTS chunk_index INTEGER')
         self._conn.execute(
             f'INSERT OR IGNORE INTO "{_REGISTRY_TABLE}" (name, embed_model, embed_dim) '
             "VALUES (?, ?, ?)",
@@ -562,6 +579,7 @@ class DuckDBBackend:
                 [float(x) for x in c.embedding],
                 json.dumps(c.metadata, ensure_ascii=False),
                 n_tokens,
+                c.chunk_index,
             )
             for c, n_tokens in zip(chunks, lengths, strict=True)
         ]
@@ -599,8 +617,9 @@ class DuckDBBackend:
                 self._conn.executemany(
                     f"""
                     INSERT INTO "{tbl}"
-                    (chunk_id, doc_id, source, content, embedding, metadata, bm25_len)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (chunk_id, doc_id, source, content, embedding, metadata, bm25_len,
+                     chunk_index)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -834,6 +853,34 @@ class DuckDBBackend:
                 plan.collection, _FULL_COLUMNS, [chunk_ids[i] for i in order]
             )
         return [self._row_to_hit(winners[chunk_ids[i]], score=scores[i]) for i in order]
+
+    def expand_window(
+        self, collection: str, hits: Sequence[SearchHit], window: int
+    ) -> list[SearchHit]:
+        """EXPAND WINDOW: fetch every seed's neighbours in one statement, then merge spans.
+
+        A chunk's position is its rank in its document by chunk_index, then rowid: chunks
+        without a chunk_index (older files, direct upsert_chunks calls) keep insertion order.
+        """
+        if not hits:
+            return list(hits)
+        table = f'"{_table_name(collection)}"'
+        rows = self._conn.execute(
+            "WITH ranked AS ("
+            "SELECT doc_id, chunk_id, content, row_number() OVER ("
+            "PARTITION BY doc_id ORDER BY chunk_index ASC NULLS LAST, rowid ASC) - 1 AS pos "
+            f"FROM {table} WHERE doc_id IN (SELECT unnest(?::VARCHAR[]))), "
+            "seeds AS (SELECT doc_id, pos FROM ranked "
+            "WHERE chunk_id IN (SELECT unnest(?::VARCHAR[]))) "
+            "SELECT r.doc_id, r.pos, r.chunk_id, r.content FROM ranked r "
+            "WHERE EXISTS (SELECT 1 FROM seeds s "
+            "WHERE s.doc_id = r.doc_id AND abs(r.pos - s.pos) <= ?) "
+            "ORDER BY r.doc_id, r.pos",
+            [sorted({h.doc_id for h in hits}), [h.chunk_id for h in hits], window],
+        ).fetchall()
+        return merge_windows(
+            hits, window, [(str(d), int(p), str(c), str(t)) for d, p, c, t in rows]
+        )
 
     def _row_to_hit(self, row: tuple[Any, ...], score: float) -> SearchHit:
         raw_meta = row[4]
